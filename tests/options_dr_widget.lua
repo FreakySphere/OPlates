@@ -32,6 +32,7 @@ end
 OPlates = {
     db = { profile = { nameplates = {
         drResetSeconds = 18.1,
+        weakSpecSignals = true,
         classToSpecDelay = 1.0,
         classToSpecDelayEnabled = true,
         showClassIcon = true,
@@ -111,7 +112,7 @@ check("weak type", weak.type, "toggle")
 check("weak width", weak.width, "full")
 check("weak name", weak.name, "Guess a spec from common spells")
 check("weak has a tooltip", type(weak.desc) == "string" and #weak.desc > 80, true)
-check("weak is off before anyone touches it", weak.get(), false)
+check("weak is on by default", weak.get(), true)
 
 weak.set(nil, true)
 check("weak setter stores true", OPlates.db.profile.nameplates.weakSpecSignals, true)

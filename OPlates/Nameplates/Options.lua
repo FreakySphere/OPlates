@@ -455,7 +455,19 @@ addon.NameplateOptionLocked = function(cfg, side, category)
     else
         enabled = cfg.classIconsEnabled and true or false
     end
-    if not enabled then return category ~= "buffList" and category ~= "debuffList" end
+    if not enabled then
+        -- Side off. Size & Position and Names stay editable only while the
+        -- Raid & Dungeon window is drawing its own icons on these plates -
+        -- the one case where a player needs to resize, move or rename a boss
+        -- icon mid-fight with the side switched off. Everything else locks,
+        -- including the buff and debuff lists.
+        local rdOn = addon.RaidDungeon and addon.RaidDungeon.IsEnabled
+            and addon.RaidDungeon:IsEnabled()
+        if rdOn then
+            return category ~= "placement" and category ~= "appearance"
+        end
+        return true
+    end
     local mode = (enemy and cfg.enemyDisplayMode or cfg.friendlyDisplayMode) or "ALL"
     if mode == "ALL" then return false end
     return not (OPEN_BY_MODE[mode] or OPEN_BY_MODE.FILTER)[category]
@@ -718,7 +730,7 @@ addon.GetWotLKNameplateOptions = function(order)
                         weakSpecSignals = {
                             order = 1, type = "toggle", width = "full",
                             name = L["Guess a spec from common spells"],
-                            desc = L["Show a spec from spells every spec of that class can cast - Frostbolt, Fireball, Shadow Bolt - when no talent spell has revealed the real spec yet. The guess is replaced the moment a talent spell proves a different spec, and it never replaces one. Off by default: a guess can be wrong."],
+                            desc = L["Show a spec from spells every spec of that class can cast - Frostbolt, Fireball, Shadow Bolt - when no talent spell has revealed the real spec yet. The guess is replaced the moment a talent spell proves a different spec, and it never replaces one. On by default: a guess can be wrong."],
                             get = function() return OPlates.db.profile.nameplates.weakSpecSignals == true end,
                             set = function(_, value)
                                 OPlates.db.profile.nameplates.weakSpecSignals = value == true

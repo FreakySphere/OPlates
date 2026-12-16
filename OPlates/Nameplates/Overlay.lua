@@ -7,6 +7,68 @@ addon._sessionStartedAt = addon._sessionStartedAt or (GetTime and GetTime() or 0
 
 local ICON_SIZE = 40
 local plates = {}
+
+-- ONE overlay per physical nameplate, not per frame.
+--
+-- A nameplate addon can expose two frames for the same plate: the Blizzard
+-- NamePlateN frame and the frame it draws instead (TidyPlates' "extended",
+-- KuiNameplates' "kui", ElvUI's "UnitFrame", RefinedBlizzPlates'
+-- "VirtualPlate"). LibNameplates reports the addon's frame on
+-- LibNameplates_NewNameplate and the Blizzard frame from IteratePlates, so
+-- keying the overlay by whichever arrived first drew TWO icons for one unit -
+-- one at the plate's own scale, one at 100% hiding behind it. At a 100%
+-- nameplate scale they sit on top of each other and nobody notices; the moment
+-- a nameplate addon scales its plates (TidyPlates "Scale") the second icon
+-- shows, which is exactly the duplicate users report.
+--
+-- The registry is therefore keyed by the Blizzard plate - the identity every
+-- LibNameplates Get* helper understands - while the overlay is parented to the
+-- frame that is actually drawn (the surface), so it follows that addon's scale.
+addon._plateIds = addon._plateIds or setmetatable({}, { __mode = "k" })
+
+-- The Blizzard plate behind a frame handed to us by LibNameplates.
+function addon.PlateIdentity(frame)
+    if not frame then return frame end
+    local id = addon._plateIds[frame]
+    if id then return id end
+    id = LibNameplates and LibNameplates.realPlate and LibNameplates.realPlate[frame]
+    -- TidyPlates keeps the link even when LibNameplates has just forgotten it
+    -- (RecycleNameplate clears realPlate before the next show).
+    if not id and frame.parentPlate then id = frame.parentPlate end
+    -- Always look for a Blizzard plate that owns this frame. It used to be
+    -- skipped when LibNameplates itself listed the frame as a nameplate, and
+    -- KuiNameplates' container lives in WorldFrame and can pass the library's
+    -- own "is this a nameplate" test - which produced a second overlay for a
+    -- unit that already had one (Toshiroqt, 542 renders in one capture).
+    if not id and LibNameplates and LibNameplates.nameplates then
+        for raw in pairs(LibNameplates.nameplates) do
+            if raw ~= frame and (raw.extended == frame or raw.kui == frame
+                or raw.UnitFrame == frame or raw.VirtualPlate == frame) then
+                id = raw
+                break
+            end
+        end
+    end
+    if id and id ~= frame then
+        addon._plateIds[frame] = id
+    elseif LibNameplates and LibNameplates.nameplates and LibNameplates.nameplates[frame] then
+        -- a genuine Blizzard plate: it will never become another plate's frame,
+        -- so the scan above never has to run for it again
+        addon._plateIds[frame] = frame
+    end
+    return id or frame
+end
+
+-- The frame a plate addon actually draws, or the Blizzard plate itself. A
+-- surface that has not been laid out yet (width 0) is ignored, so the first
+-- render still lands on the plate and the next refresh moves it.
+function addon.PlateSurface(id)
+    if not id then return id end
+    local s = id.extended or id.kui or id.UnitFrame or id.VirtualPlate
+    if s and s.SetPoint and s.GetWidth and (s:GetWidth() or 0) > 0 then return s end
+    return id
+end
+
 local cacheByGUID = {}
 local cacheByName = {}
 local flagCarrierGUIDs = {}
@@ -97,7 +159,13 @@ local stats = {
     -- hybrid bookkeeping: kept = a shallower off-tree talent was refused,
     -- moved = a deeper (still sub-40-point) talent named the main tree
     hybridKept = 0, hybridMoved = 0,
+    -- Debug-only perf counters. Without them a "feels smoother" report cannot
+    -- be compared with anything: render= is how many plates were redrawn,
+    -- refresh= how many full passes ran, ms= how much time those passes cost
+    -- and fps= what the client was actually drawing.
+    renders = 0, refreshes = 0, ms = 0, frames = 0,
 }
+addon._prof = type(debugprofilestop) == "function" and debugprofilestop or nil
 function stats.Bump(tbl, key)
     key = key or "none"
     tbl[key] = (tbl[key] or 0) + 1
@@ -298,13 +366,35 @@ function addon:RequestRefreshNameplateOverlayGUID(guid)
             if addon._debugEnabled then DCompact("OVERLAY", targetGUID, "TARGETED refresh executing guid=%s attempt=%d", tostring(targetGUID), f._attempt) end
             local targetData = addon.TalentScanner and addon.TalentScanner:Get(targetGUID)
             local targetName = targetData and targetData.name
+            if not targetName then
+                local cached = cacheByGUID[targetGUID]
+                targetName = cached and cached.name
+            end
             local matched = false
             for plate, ov in pairs(plates) do
                 if plate and ov then
                     local plateGUID = LibNameplates and LibNameplates.GetGUID and LibNameplates:GetGUID(plate)
                     local plateName = LibNameplates and LibNameplates.GetName and LibNameplates:GetName(plate)
-                    -- Only match by GUID - never by name alone to prevent cross-contamination
-                    if plate:IsShown() and (plateGUID == targetGUID or (not plateGUID and ov._guid == targetGUID)) then
+                    -- A plate with a GUID must match exactly - never by name, or
+                    -- a same-named mob would be redrawn. A plate with NO GUID is
+                    -- the stock-client friendly plate: the client gives it no
+                    -- unit token, so LibNameplates can only learn its GUID from
+                    -- the target, the mouseover, a raid icon or a health-bar
+                    -- fingerprint. With a side switched off the player path never
+                    -- runs either, so ov._guid is nil and such a plate could
+                    -- never match: every CC on a party member burned the full
+                    -- 20-sweep / 2 s retry loop and then a full refresh. The
+                    -- name is the only link that plate has, and this is render
+                    -- routing only - it decides WHICH plate to redraw, and a
+                    -- redraw re-reads that plate's own state, so a wrong guess
+                    -- costs one wasted render and can never move data between
+                    -- players. ov._auraGUID is the GUID that plate already uses
+                    -- for its aura lookups, so it is checked first.
+                    local sameName = targetName ~= nil and plateName ~= nil
+                        and ShortName(targetName) == ShortName(plateName)
+                    local surface = ov.plate or plate
+                    if surface:IsShown() and (plateGUID == targetGUID
+                        or (not plateGUID and (ov._guid == targetGUID or ov._auraGUID == targetGUID or sameName))) then
                         UpdatePlate(plate)
                         matched = true
                     end
@@ -1215,6 +1305,16 @@ local function FindUnitByGUID(guid)
     return nil
 end
 
+-- A party or raid member: the player himself, a group player, or a group pet.
+-- A mind-controlled member turns hostile and takes the enemy path - he is still
+-- your group, so "hide enemy outside PvP" must not erase him and his icon has
+-- to survive the flip.
+function addon.IsGroupMemberGUID(guid)
+    local u = guid and FindUnitByGUID(guid)
+    if not u then return false end
+    return u == "player" or u:find("^party") ~= nil or u:find("^raid") ~= nil
+end
+
 local function FindUnitByName(name)
     if not name or name == "" then return nil end
     for _, unit in ipairs(unitCandidates) do
@@ -1468,9 +1568,11 @@ local GUARDIAN_OWNER_CLASS = {
     [15352] = "SHAMAN",      -- Greater Earth Elemental
     [19668] = "PRIEST",      -- Shadowfiend
     [1964]  = "DRUID",       -- Treant (Force of Nature)
-    [510]   = "MAGE",        -- Water Elemental
+    [510]   = "MAGE",        -- Water Elemental (classic ranks)
+    [37994] = "MAGE",        -- Water Elemental (WotLK: Summon Water Elemental)
     [26125] = "DEATHKNIGHT", -- Ghoul (Raise Dead)
     [27829] = "DEATHKNIGHT", -- Ebon Gargoyle
+    [27893] = "DEATHKNIGHT", -- Dancing Rune Weapon (creature "Rune Weapon")
     [89]    = "WARLOCK",     -- Infernal
     [11859] = "WARLOCK",     -- Doomguard
 }
@@ -1496,6 +1598,17 @@ local function IsSuppressedPetGUID(guid)
 end
 
 local function NotePetOwner(petGUID, petName, ownerClass)
+    -- name -> GUID bridge. An enemy pet's plate often arrives with no GUID at
+    -- all on a stock client, and without one its auras are unreachable; the
+    -- name the combat log prints with the summon is the only link. A name two
+    -- different pets share is dropped instead of guessed.
+    if petGUID and petName and petName ~= "" and petName ~= UNKNOWN then
+        local map = addon._petGUIDByName
+        if not map then map = {}; addon._petGUIDByName = map end
+        local prev = map[petName]
+        if prev == nil then map[petName] = petGUID
+        elseif prev ~= petGUID then map[petName] = false end
+    end
     if not ownerClass then return false end
     local changed = false
     if petGUID and petOwnerClassByGUID[petGUID] ~= ownerClass then
@@ -1541,6 +1654,13 @@ end
 
 local function RebuildPetNames()
     wipe(friendlyPetNames); wipe(enemyPetNames)
+    -- pet name -> the group token that owns it. A stock client often cannot
+    -- tie a pet's plate to a GUID, and without a unit the plate can never read
+    -- an aura - which is why a pet used to keep its paw while its owner's
+    -- debuffs were visible. Names repeat ("Wolf"), so a shared name is dropped.
+    local byName = addon._petUnitByName or {}
+    wipe(byName)
+    addon._petUnitByName = byName
     local function add(set, petUnit, ownerUnit)
         if UnitExists(petUnit) and not UnitIsPlayer(petUnit) then
             local guid = UnitGUID(petUnit)
@@ -1552,6 +1672,19 @@ local function RebuildPetNames()
                 local name = UnitName(petUnit)
                 if name and name ~= "" and name ~= UNKNOWN then
                     set[name] = true
+                    local prev = byName[name]
+                    if prev == nil then
+                        byName[name] = petUnit
+                    elseif prev and prev ~= petUnit then
+                        -- one pet answers to two tokens (its own "pet" and its
+                        -- raid/party slot), which is not a name collision. Only
+                        -- two DIFFERENT pets may poison the name - comparing
+                        -- tokens instead of GUIDs made the player's own pet
+                        -- unresolvable and cost it its auras.
+                        local prevGUID = UnitGUID(prev)
+                        if prevGUID == nil then byName[name] = petUnit
+                        elseif prevGUID ~= guid then byName[name] = false end
+                    end
                     local ownerClass = ownerUnit and UnitExists(ownerUnit) and select(2, UnitClass(ownerUnit)) or nil
                     NotePetOwner(guid, name, ownerClass)
                 end
@@ -1681,6 +1814,20 @@ local function IsIconPetGUID(guid)
     return IsPetGUID(guid) or GuardianClass(guid) ~= nil
 end
 
+-- Who applied an aura: a player, a player's pet, or the encounter itself.
+-- The combat-log flags decide first, because Warmane player GUIDs are not
+-- always 0x0-prefixed (see the note at the aura dispatch).
+-- (on addon, not a local: the file's main chunk sits at Lua 5.1's 200-local
+-- ceiling, and one more local stops it compiling)
+function addon.AuraSourceKind(guid, flags)
+    if IsPlayerFlags(flags) or IsPlayerGUID(guid) then return "player" end
+    -- a real pet (0xF14), or a guardian / totem / elemental whose owner class
+    -- is known. NOT every 0xF13 creature: that prefix is every NPC in the
+    -- game, and calling them all pets turned a boss's stun into a pet's CC.
+    if IsIconPetGUID(guid) then return "pet" end
+    return "creature"
+end
+
 local function RememberAllUnits()
     RememberUnit("player")
     RememberUnit("pet")
@@ -1730,7 +1877,7 @@ local function AllUnitCC(unit, noRoots)
         local category = addon.GetCrowdControlCategory(spellId, name)
         if category and not (noRoots and (category == "root" or category == "disarm")) then
             local start = duration and duration > 0 and expirationTime and expirationTime - duration or nil
-            list[#list + 1] = { icon = icon, spellID = spellId, category = category, debuffType = debuffType,
+            list[#list + 1] = { icon = addon.FixIcon(icon), spellID = spellId, category = category, debuffType = debuffType,
                 start = start, duration = start and duration or nil, expires = start and expirationTime or nil,
                 priority = addon.CrowdControlPriority(category, spellId), order = i }
         end
@@ -1801,6 +1948,7 @@ local function GetWhitelistedAura(unit, cfg, enemy)
     if not wantBuffs and not wantDebuffs then return nil end
     local best
     local function consider(icon, spellID, duration, expirationTime, kind, priority)
+        icon = addon.FixIcon(icon)
         if spellID and icon then LearnDuration(spellID, duration) end
         if spellID and icon and (not best or priority > best.priority) then
             local start = duration and duration > 0 and expirationTime and expirationTime - duration or nil
@@ -1920,6 +2068,36 @@ local function PickCC(guid, now)
     return best
 end
 
+-- The best CC this profile may DRAW on a plate, and (second return) the best
+-- one it may not. Raid & Dungeon owns every aura a creature applied: with
+-- "Show on plates" off a boss CC is not drawn, and the plate falls back to the
+-- best player/pet CC underneath it instead of to no icon at all.
+-- PickCC above still returns the true top CC: the GUID-less plate lookup and
+-- the Healer CC alert want the real one, not the filtered one.
+-- (on addon, not a local: the file's main chunk sits at Lua 5.1's 200-local
+-- ceiling, and one more local stops it compiling)
+function addon.BestAllowedCC(guid, now, allowCreature)
+    local stack = ccStackByGUID[guid]
+    if not stack then return nil end
+    local best, blocked
+    for _, e in pairs(stack) do
+        local stale = (e.exact and e.expires and e.expires <= now)
+            or (not e.exact and e.start and now - e.start >= CC_STALE_AFTER)
+        if not stale then
+            local src = e.srcKind or "creature"
+            if allowCreature or src == "player" or src == "pet" then
+                if not best or e.priority > best.priority
+                    or (e.priority == best.priority and (e.start or 0) > (best.start or 0)) then
+                    best = e
+                end
+            elseif not blocked or (e.priority or 0) > (blocked.priority or 0) then
+                blocked = e
+            end
+        end
+    end
+    return best, blocked
+end
+
 local function SyncAuras(unit)
     if not unit or not UnitExists(unit) then return end
     local guid = UnitGUID(unit)
@@ -1936,11 +2114,22 @@ local function SyncAuras(unit)
     local showCC = AuraSettings(cfg, enemy)
     local now = GetTime()
     local stack
+    local oldStack = ccStackByGUID[guid]
     if showCC then
         for _, e in ipairs(AllUnitCC(unit)) do
             stack = stack or {}
+            -- the token read cannot see the caster, so the combat-log
+            -- classification is carried over; an aura nobody saw applied is
+            -- treated as an encounter aura (the conservative choice)
+            -- TODO(KI-1, OPlates_v2.00_KNOWN_ISSUES.md): a player's CC that was
+            -- never seen in the combat log lands here and draws as boss tier.
+            -- Fix: classify by the caster name this read already returns,
+            -- through the unique-name proof AuraKeyForPlate uses. Only upgrade
+            -- when there is proof; never flip the default to "player".
+            local prev = oldStack and oldStack[e.spellID]
             stack[e.spellID] = { icon = e.icon, spellID = e.spellID, category = e.category, priority = e.priority,
-                start = e.start, duration = e.duration, expires = e.expires, exact = true }
+                start = e.start, duration = e.duration, expires = e.expires, exact = true,
+                srcKind = (prev and prev.srcKind) or "creature", srcGUID = prev and prev.srcGUID }
             if e.spellID and not addon.CrowdControlBaseDuration[e.spellID] then LearnDuration(e.spellID, e.duration) end
         end
         -- the combat log can report a CC a moment before the unit's aura
@@ -1959,6 +2148,11 @@ local function SyncAuras(unit)
     PickCC(guid, now)
     local aura = GetWhitelistedAura(unit, cfg, enemy)
     local oldAura = auraByGUID[guid]
+    if aura and not aura.srcKind then
+        local prev = oldAura and oldAura.spellID == aura.spellID and oldAura
+        aura.srcKind = (prev and prev.srcKind) or "creature"
+        aura.srcGUID = prev and prev.srcGUID
+    end
     if not aura and oldAura and not oldAura.exact and now - (oldAura.start or 0) < 1 then aura = oldAura end
     auraByGUID[guid] = aura
 end
@@ -2081,7 +2275,7 @@ end
 addon.DebugAuraKeyForPlate = AuraKeyForPlate
 
 local function HideOverlay(plate)
-    local ov = plates[plate]
+    local ov = plates[addon.PlateIdentity(plate)]
     if not ov then return end
     ov:Hide()
     ov.icon:Hide()
@@ -2092,6 +2286,9 @@ local function HideOverlay(plate)
     ov._ccTimerExpires = nil
     ov._auraDropAt = nil
     ov.isTarget = false
+    -- the overlay is recycled between plates; a stale base icon made an ICON
+    -- line (and /op why) describe the plate that used the frame before
+    ov._baseIcon = nil
     -- Keep the overlay OnUpdate alive while hidden. The overlay can be recycled by
     -- LibNameplates when the camera moves, and the class-to-spec transition timer is
     -- deliberately persistent across hide/show cycles.
@@ -2126,6 +2323,13 @@ local function CreateOverlay(plate)
     f.ccTimerText:SetPoint("CENTER", f, "CENTER", 0, 0)
     f.ccTimerText:Hide()
     f:SetScript("OnUpdate", function(self, elapsed)
+        -- Idle overlays - the great majority - have nothing pending, and the
+        -- body below does nothing unless one of these four is set. Returning
+        -- first keeps DB() and GetTime() off every plate on every frame.
+        if not self._ccTimerExpires and not self._auraDropAt
+            and not self._specTransitionAt and not self.isTarget then
+            return
+        end
         local cfg = DB()
         local now = GetTime()
         if self._ccTimerExpires and now >= (self._ccTimerNext or 0) then
@@ -2170,8 +2374,37 @@ local function CreateOverlay(plate)
 end
 
 local function EnsureOverlay(plate)
-    if not plates[plate] then plates[plate] = CreateOverlay(plate) end
-    return plates[plate]
+    local key = addon.PlateIdentity(plate)
+    local ov = plates[key]
+    if not ov then
+        -- an overlay created before this plate's addon frame was known: adopt
+        -- it instead of drawing a second icon for the same unit
+        ov = plates[plate]
+        if ov then plates[plate] = nil end
+        if not ov then
+            for k, cand in pairs(plates) do
+                if k ~= key and addon.PlateIdentity(k) == key then
+                    plates[k] = nil
+                    ov = cand
+                    if addon._debugEnabled then D("OVERLAY", "adopted overlay for %s (one per plate)", tostring(key)) end
+                    break
+                end
+            end
+        end
+        if not ov then ov = CreateOverlay(key) end
+        plates[key] = ov
+    end
+    ov._plateKey = key
+    -- follow the frame the addon draws: that is the one that carries its scale
+    local surface = addon.PlateSurface(key)
+    if ov.plate ~= surface then
+        ov.plate = surface
+        if ov.GetParent and ov:GetParent() ~= surface then ov:SetParent(surface) end
+        if addon._debugEnabled then
+            D("OVERLAY", "overlay parent -> %s", surface == key and "Blizzard plate" or "addon plate frame")
+        end
+    end
+    return ov
 end
 
 local function SizeBorderToIcon(ov)
@@ -2180,6 +2413,30 @@ local function SizeBorderToIcon(ov)
     ov.colorBorder:ClearAllPoints()
     ov.colorBorder:SetSize(w, w)
     ov.colorBorder:SetPoint("CENTER", ov, "CENTER")
+end
+
+-- OPlates' size settings are absolute: "pet icon 0.8" has to be 0.8 on every
+-- plate. A nameplate addon is free to scale the Blizzard plate per unit type,
+-- and a child frame inherits that scale. ThreatPlates does exactly this with
+-- its own per-type table (db.nameplate.scale[T]): in the Water Elemental
+-- capture the guardian's plate was 0.45 against the player's own pet at 1.00,
+-- so the SAME petIconSize drew the guardian at 45% of the felguard. Dividing
+-- the plate's scale back out makes the configured number the real one.
+-- Clamped, so a broken plate scale cannot explode an icon.
+-- (on addon, not a local: the file's main chunk sits at Lua 5.1's 200-local
+-- ceiling, and one more local stops it compiling)
+function addon.SetIconScale(ov, scale)
+    if not ov then return end
+    local p = ov.plate
+    local s = (p and p.GetScale and p:GetScale()) or 1
+    if type(s) ~= "number" or s ~= s or s <= 0 then
+        s = 1
+    elseif s < 0.2 then
+        s = 0.2
+    elseif s > 5 then
+        s = 5
+    end
+    ov:SetScale((scale or 1) / s)
 end
 
 local function ApplyBaseBorder(ov, classFile, target, question)
@@ -2191,24 +2448,24 @@ local function ApplyBaseBorder(ov, classFile, target, question)
         -- every refresh (that restart made the pulse irregular).
         if not ov.isTarget then ov._pulse = 0 end
         ov.isTarget = true
-        ov:SetFrameStrata("DIALOG")
+        if ov._strata ~= "DIALOG" then ov._strata = "DIALOG"; ov:SetFrameStrata("DIALOG") end
     elseif question then
         ov.colorBorder:SetVertexColor(0.35, 0.35, 0.35, 1)
         ov.colorBorder:SetAlpha(1)
         ov.colorBorder:Show()
         ov.isTarget = false
-        ov:SetFrameStrata("HIGH")
+        if ov._strata ~= "HIGH" then ov._strata = "HIGH"; ov:SetFrameStrata("HIGH") end
     elseif classFile then
         local r, g, b = addon.GetClassColor(classFile)
         ov.colorBorder:SetVertexColor(r, g, b, 1)
         ov.colorBorder:SetAlpha(1)
         ov.colorBorder:Show()
         ov.isTarget = false
-        ov:SetFrameStrata("HIGH")
+        if ov._strata ~= "HIGH" then ov._strata = "HIGH"; ov:SetFrameStrata("HIGH") end
     else
         ov.colorBorder:Hide()
         ov.isTarget = false
-        ov:SetFrameStrata("HIGH")
+        if ov._strata ~= "HIGH" then ov._strata = "HIGH"; ov:SetFrameStrata("HIGH") end
     end
 end
 
@@ -2254,6 +2511,179 @@ local function SetCenterTimer(ov, enemy, start, duration, guessed)
 end
 addon.NameplateSetCenterTimer = SetCenterTimer
 
+-- The one line that explains a plate icon, into the same /op debug stream:
+-- every candidate with its tier, the base icon and the winner. Printed only
+-- when the decision changes, so a 25-man raid does not flood the chat.
+function addon.NameplateLogIcon(ov, guid, enemy, best, trace)
+    if not addon._debugEnabled then return end
+    local name = "?"
+    if ov.plate and LibNameplates and LibNameplates.GetName then name = LibNameplates:GetName(ov._plateKey or ov.plate) or "?" end
+    local RD = addon.RaidDungeon
+    -- The target highlight is a state of its own, so it belongs in the
+    -- signature: without it a capture could never prove the pulse fired on a
+    -- plate that draws normally (RDONLY carried target=, the ICON line did
+    -- not), and a pure target change would not emit a line at all.
+    local tgt = (addon.IsTargetPlate and addon.IsTargetPlate(ov._plateKey or ov.plate, ov._unit)) and true or false
+    local sig = tostring(best and best.spellID) .. "/" .. tostring(best and best.tier) .. "/" .. tostring(#trace)
+        .. "/" .. tostring(tgt)
+    if ov._iconSig == sig then return end
+    ov._iconSig = sig
+    local bits = {}
+    for i = 1, #trace do
+        local c = trace[i]
+        -- source matters more than anything else in a capture: it is what
+        -- picks the tier and what "Show on plates" is allowed to hide
+        bits[i] = (RD and RD:TierLabel(c.tier) or tostring(c.tier)) .. ":" .. tostring(c.kind)
+            .. "/" .. tostring(c.spellID) .. "(" .. tostring(c.src or "?") .. ")"
+    end
+    -- the spell name, so a capture can be read without a spell-ID lookup
+    local wname = ""
+    if best then
+        local n = best.name or (best.spellID and GetSpellInfo and GetSpellInfo(best.spellID))
+        if n then wname = " " .. tostring(n) end
+    end
+    -- plateScale is the scale the plate addon put on the Blizzard plate (a
+    -- child frame inherits it). ThreatPlates uses one value per unit type, so
+    -- two pets can differ here; the icon scale is compensated for it, and this
+    -- field is what proves which plate was shrunk.
+    local ps = (ov.plate and ov.plate.GetScale and ov.plate:GetScale()) or 1
+    addon:DebugLog("ICON", "plate=%s guid=%s side=%s base=%s cand=[%s] winner=%s%s icon=%s target=%s plateScale=%.2f",
+        tostring(name), tostring(guid), enemy and "enemy" or "friendly",
+        tostring(ov._baseIcon or "-"), table.concat(bits, " "),
+        best and ((RD and RD:TierLabel(best.tier) or tostring(best.tier)) .. "/" .. tostring(best.spellID)) or "none",
+        wname, best and addon.IconName(best.icon) or "-", tostring(tgt), ps)
+end
+
+-- The class of a plate the client gives no GUID to. A stock client hands
+-- friendly plates no GUID until they are hovered, so with the side switched off
+-- nothing fills the GUID cache and a Raid & Dungeon icon fell back to the
+-- "unknown" grey ring - until a hover gave the plate a GUID and the ring turned
+-- into the class colour. The name is the handle the client does give: the group
+-- roster knows the class, and the name cache usually has it already.
+-- (on addon: Overlay.lua's main chunk is at Lua 5.1's 200-local ceiling)
+function addon.PlateClassByName(name)
+    if not name or name == "" then return nil end
+    local memo = addon._plateClassByName
+    if not memo then memo = {}; addon._plateClassByName = memo end
+    local hit = memo[name]
+    if hit then
+        if type(hit) == "string" then return hit end
+        -- a number is "ask again at", so an unknown plate does not walk the
+        -- whole roster on every redraw
+        if GetTime() < hit then return nil end
+    end
+    local cached = cacheByName[name]
+    local classFile = cached and cached.class
+    if not classFile then
+        local unit = FindUnitByName(name)
+        if unit then classFile = select(2, UnitClass(unit)) end
+    end
+    memo[name] = classFile or (GetTime() + 5)
+    return classFile
+end
+
+-- The size the plate's OWN icon would have. A Raid & Dungeon icon replaces that
+-- icon, so it has to wear the same size: a healer is healer-sized, a flag
+-- carrier flag-sized, a pet pet-sized. Before this the boss icon used one size
+-- for every player, so every Size & Position slider except the class one looked
+-- dead while the side was switched off.
+function addon.RaidIconScale(cfg, enemy, isPet, data, hasFlag)
+    if enemy then
+        if isPet then return cfg.enemyPetIconSize or 0.8 end
+        if hasFlag and cfg.enemyFlagCarrierIcon then return cfg.enemyFlagCarrierIconSize or 1.5 end
+        if data and data.isHealer and cfg.enemyHealerIcon then return cfg.enemyHealerIconSize or 1.35 end
+        return (cfg.enemyIconScale or 100) / 100
+    end
+    if isPet then return cfg.petIconSize or 0.8 end
+    if hasFlag and cfg.useFlagCarrierIcon ~= false then return cfg.flagCarrierIconSize or 1.5 end
+    if data and data.isHealer and cfg.useHealerIcon ~= false then return cfg.healerIconSize or 1.35 end
+    return cfg.classIconSize or 1
+end
+
+-- Raid & Dungeon icons do not follow the Friendly / Enemy icon settings - they
+-- are the whole point of the window's "Show on plates" switch, so when a side
+-- is switched off (or its display mode excludes this player) the boss aura is
+-- still drawn. Size and position, though, come from that side's own Size &
+-- Position section: with the side off those are the only sections left
+-- unlocked, so a boss icon can still be resized and moved mid-fight.
+--
+-- Returns true when it drew something, so the caller can stop before hiding
+-- the plate.
+function addon.NameplateApplyRaidOnly(plate, ov, guid, unit, name, enemy, cfg)
+    local RD = addon.RaidDungeon
+    if not RD or not RD.IsEnabled or not RD:IsEnabled() then return false end
+    -- /op why reads these: without them a plate drawn by this path reported
+    -- "unit=- side=?" and looked like a plate the addon did not know.
+    ov._side, ov._unit = enemy and "enemy" or "friendly", unit
+    ov._iconSide = enemy and "enemy" or "friendly"
+    local pname = name
+    if not pname and LibNameplates and LibNameplates.GetName then pname = LibNameplates:GetName(plate) end
+    local rd = (guid or pname) and RD:GetDisplay(guid, unit, pname, ov._isPet)
+    if not rd then return false end
+    -- position and size both follow the side's own settings. With the side off
+    -- those two sections are the only ones left unlocked, which is what lets a
+    -- boss icon be resized and moved without turning the side back on.
+    local ox = enemy and (cfg.enemyIconOffsetX or 0) or (cfg.classIconHorizontalOffset or 0)
+    local oy = enemy and (cfg.enemyIconOffsetY or 0) or (cfg.classIconOffset or 0)
+    ov:ClearAllPoints()
+    ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", ox, 8 + oy)
+    local data = (guid and cacheByGUID[guid]) or (pname and cacheByName[pname])
+    local hasFlag = FlagForPlate(guid, pname)
+    addon.SetIconScale(ov, addon.RaidIconScale(cfg, enemy, ov._isPet, data, hasFlag))
+    ov:SetSize(ICON_SIZE, ICON_SIZE)
+    addon.SetCircularTexture(ov.icon, rd.icon)
+    ov.icon:Show()
+    -- the ring is the class of the unit, never the kind of aura
+    local classFile
+    if ov._isPet then
+        classFile = PetOwnerClass(guid, pname)
+    else
+        classFile = guid and KnownClass(guid)
+        if not classFile then classFile = addon.PlateClassByName(pname) end
+    end
+    -- The plate's own icon wears the target pulse, so the icon that REPLACES it
+    -- must wear it too. Without this, every boss aura drawn while a side was
+    -- switched off kept its class ring on the target - the one icon in the
+    -- addon that ignored the highlight.
+    local target = addon.IsTargetPlate and addon.IsTargetPlate(plate, unit) or false
+    ApplyBaseBorder(ov, classFile, target, not classFile and not target)
+    SetCenterTimer(ov, enemy, rd.start, rd.duration, false)
+    ov._auraDropAt = (rd.duration and rd.duration > 0) and rd.expires or (GetTime() + 0.5)
+    ov._rdSpell = rd.spellID
+    ov._isQuestion = false
+    local tier = RD:TierOf(rd)
+    ov._iconTrace = { { tier = tier, prio = rd.prio or 0, order = 3, kind = "rd", src = "creature",
+        icon = rd.icon, spellID = rd.spellID, border = "rd", cat = rd.cat, name = rd.name } }
+    ov._iconWinner = ov._iconTrace[1]
+    ov.arenaText:Hide()
+    local showName = enemy and cfg.enemyShowPlayerName or (not enemy and cfg.showPlayerName)
+    if showName and name then
+        ov.nameText:SetText(name)
+        if cfg and enemy then ov.nameText:SetTextColor(1, 0.35, 0.35) else ov.nameText:SetTextColor(1, 1, 1) end
+        ov.nameText:Show()
+    else
+        ov.nameText:Hide()
+    end
+    if addon._debugEnabled then
+        -- plate and class are the two fields that explain the ring: a
+        -- GUID-less plate with class=- is exactly the grey-ring case.
+        -- target= and icon= explain the other two: whether the highlight was
+        -- applied, and which texture the plate actually drew.
+        local tex = addon.IconName(rd.icon)
+        -- "no base icon" rather than "side icons off": this path also runs when
+        -- the side is ON but the class/spec/pet toggle is off (the "Minimal"
+        -- shortcut in the Raid & Dungeon window). Saying "side icons off" there
+        -- was simply false and sent a reader looking at the wrong setting.
+        D("RDONLY", "guid=%s plate=%s class=%s spell=%d (%s) cat=%s side=%s target=%s icon=%s (no base icon, boss aura kept)",
+            tostring(guid), tostring(pname), tostring(classFile or "-"), rd.spellID,
+            tostring(rd.name), tostring(rd.cat), enemy and "enemy" or "friendly",
+            tostring(target), tex)
+        addon.NameplateLogIcon(ov, guid, enemy, ov._iconWinner, ov._iconTrace or {})
+    end
+    ov:Show()
+    return true
+end
+
 -- an entry stays until its aura is removed (SPELL_AURA_REMOVED clears it,
 -- and a live token read replaces it). An estimate only sets the centre number;
 -- it never removes the icon. A real token read (exact) ends at its real expiry.
@@ -2264,54 +2694,127 @@ local function LiveEntry(store, guid, now)
     return e, e.exact and e.expires or nil
 end
 
--- CC / whitelisted aura replacement, per side (AuraSettings). Sets
--- ov._auraDropAt so the overlay re-renders by itself when the icon ends.
+-- One icon per plate, chosen by tier (addon.RaidDungeon.TIER) and then by the
+-- aura's own priority. Every candidate is kept on ov._iconTrace, so /op why can
+-- explain a missing icon after the fact instead of guessing.
+--
+-- Sets ov._auraDropAt so the overlay re-renders by itself when the icon ends.
 local function ApplyAuraOverlay(ov, guid, unit, classFile, target, enemy)
     local cfg = DB()
     -- a GUID-less player plate looks the store up by its render-only key.
     guid = guid or ov._auraGUID
     local showCC, auraOn, wantBuffs, wantDebuffs = AuraSettings(cfg, enemy)
     local now = GetTime()
-    local entry, dropAt
-    if guid and showCC then
-        PickCC(guid, now)
-        entry, dropAt = LiveEntry(ccByGUID, guid, now)
-        -- an unread CC re-renders when it goes stale (see CC_STALE_AFTER).
-        if entry and not entry.exact and entry.start then dropAt = entry.start + CC_STALE_AFTER end
+    local T = addon.ICON_TIER
+    -- reuse the array: this runs for every visible plate, and a fresh table
+    -- per call is garbage the client has to collect
+    local trace = ov._iconTrace
+    if not trace then trace = {} ov._iconTrace = trace end
+    for i = #trace, 1, -1 do trace[i] = nil end
+    local best
+
+    local function consider(c)
+        trace[#trace + 1] = c
+        if not best then best = c return end
+        if c.tier < best.tier then best = c
+        elseif c.tier == best.tier then
+            local cp, bp = c.prio or 0, best.prio or 0
+            if cp > bp then best = c
+            elseif cp == bp and (c.order or 0) > (best.order or 0) then best = c end
+        end
     end
-    if not entry and guid and auraOn then
+
+    -- A / D / G: a crowd control. The combat log knows who applied it, so the
+    -- same stun sorts as a player's, a pet's or the encounter's. "Show on
+    -- plates" owns the encounter's: with it off a creature's CC is not drawn
+    -- (and a player's CC underneath it still is).
+    local RD = addon.RaidDungeon
+    local rdOn = (RD and RD.IsEnabled and RD:IsEnabled()) and true or false
+    if guid and showCC and T then
+        PickCC(guid, now)                       -- drops the expired entries
+        local e, blocked = addon.BestAllowedCC(guid, now, rdOn)
+        if e then
+            local src = e.srcKind or "creature"
+            local tier = (src == "player" and T.CC_PLAYER) or (src == "pet" and T.CC_PET) or T.CC_BOSS
+            consider({ tier = tier, prio = e.priority or 0, order = 1, kind = "cc", src = src,
+                icon = e.icon, start = e.start, duration = e.duration, guessed = e.guessed,
+                spellID = e.spellID, border = "class",
+                dropAt = (e.exact and e.expires) or ((not e.exact and e.start) and (e.start + CC_STALE_AFTER)) or nil })
+        elseif blocked and addon._debugEnabled then
+            -- the switch did its job: the CC is on the unit, it is not drawn
+            trace[#trace + 1] = { tier = T.CC_BOSS, kind = "cc-off", src = blocked.srcKind or "creature",
+                spellID = blocked.spellID, icon = blocked.icon }
+        end
+    end
+
+    -- B / C / E / F: the player's own whitelist.
+    if guid and auraOn and T then
         local aura, auraDrop = LiveEntry(auraByGUID, guid, now)
         if aura then
+            local src = aura.srcKind or "creature"
             local buffSet, debuffSet = SideLists(cfg, enemy)
-            if (aura.kind == "buff" and wantBuffs and buffSet[aura.spellID])
-                or (aura.kind == "debuff" and wantDebuffs and debuffSet[aura.spellID]) then
-                entry, dropAt = aura, auraDrop
+            local allowed = rdOn or src == "player" or src == "pet"
+            if allowed and ((aura.kind == "buff" and wantBuffs and buffSet[aura.spellID])
+                or (aura.kind == "debuff" and wantDebuffs and debuffSet[aura.spellID])) then
+                local tier
+                if aura.kind == "buff" then
+                    tier = (src == "player" and T.BUFF_PLAYER) or (src == "pet" and T.BUFF_PET) or T.BUFF_BOSS
+                else
+                    tier = (src == "player" and T.DEBUFF_PLAYER) or (src == "pet" and T.DEBUFF_PET) or T.DEBUFF_BOSS
+                end
+                consider({ tier = tier, prio = 0, order = 2, kind = "aura", src = src,
+                    icon = aura.icon, start = aura.start, duration = aura.duration, guessed = aura.guessed,
+                    spellID = aura.spellID, border = "class", dropAt = auraDrop })
+            elseif not allowed and addon._debugEnabled then
+                trace[#trace + 1] = { tier = T.DEBUFF_BOSS, kind = "aura-off", src = src,
+                    spellID = aura.spellID, icon = aura.icon }
             end
         end
     end
-    if not entry then
+
+    -- G / H / I: the encounter's own auras, read straight from the group token.
+    if RD and T then
+        local pname
+        if ov.plate and LibNameplates and LibNameplates.GetName then
+            pname = LibNameplates:GetName(ov.plate)
+        end
+        local rd = (guid or pname) and RD:GetDisplay(guid, unit, pname, ov._isPet)
+        if rd then
+            consider({ tier = RD:TierOf(rd), prio = rd.prio or 0, order = 3, kind = "rd",
+                src = "creature", icon = rd.icon, start = rd.start, duration = rd.duration, guessed = false,
+                spellID = rd.spellID, border = "rd", cat = rd.cat, name = rd.name,
+                dropAt = (rd.duration and rd.duration > 0) and rd.expires or (now + 0.5) })
+        end
+    end
+
+    if not best then
         ov._auraDropAt = nil
+        ov._iconWinner = nil
+        ov._rdSpell = nil
         SetCenterTimer(ov, enemy, nil)
+        addon.NameplateLogIcon(ov, guid, enemy, nil, trace)
         return false
     end
-    addon.SetCircularTexture(ov.icon, entry.icon)
+
+    ov._iconWinner = best
+    addon.SetCircularTexture(ov.icon, best.icon)
     ov.icon:Show()
-    if classFile then
-        ApplyBaseBorder(ov, classFile, target, false)
-    elseif target then
-        ApplyBaseBorder(ov, nil, target, false)
-    else
-        ApplyBaseBorder(ov, nil, false, true)
-    end
-    SetCenterTimer(ov, enemy, entry.start, entry.duration, entry.guessed)
-    ov._auraDropAt = dropAt
-    return true, entry.spellID
+    -- One ring colour on every plate, whatever the icon is: the class of the
+    -- unit it belongs to (the owner's class on a pet). The icon already says
+    -- what the aura is; the ring never encodes the kind of aura. Grey only when
+    -- there is no class to show at all.
+    ApplyBaseBorder(ov, classFile, target, not classFile and not target)
+    SetCenterTimer(ov, enemy, best.start, best.duration, best.guessed)
+    ov._auraDropAt = best.dropAt
+    ov._rdSpell = (best.kind == "rd") and best.spellID or nil
+    addon.NameplateLogIcon(ov, guid, enemy, best, trace)
+    return true, best.spellID
 end
 
 local function IsTargetPlate(plate, unit)
     local targetGUID = UnitGUID("target")
     if not targetGUID then return false end
-    local ov = plates[plate]
+    local ov = plates[addon.PlateIdentity(plate)]
     local guid = LibNameplates and LibNameplates.GetGUID and LibNameplates:GetGUID(plate)
         or (ov and ov._guid)
     if guid then return guid == targetGUID end
@@ -2448,7 +2951,7 @@ local function LogIcon(ov, side, guid, name, cfg, enemy, classFile, data, iconKi
     ov._iconLogged = key
     stats.Bump(stats.icons[side] or stats.icons.friendly, iconKind)
     if form == "BEAR" or form == "CAT" then stats.Bump(stats.forms, form) end
-    D("ICON", "side=%s name=%s guid=%s mode=%s class=%s spec=%s role=%s healer=%s tank=%s form=%s kind=%s shown=%s",
+    D("BASE", "side=%s name=%s guid=%s mode=%s class=%s spec=%s role=%s healer=%s tank=%s form=%s kind=%s shown=%s",
         side, tostring(name), tostring(guid), tostring(CurrentDisplayMode(cfg, enemy)),
         tostring(classFile), tostring(data.spec), tostring(data.specRole),
         tostring(data.isHealer), tostring(data.isTank), tostring(form or "-"), tostring(iconKind), tostring(shown))
@@ -2557,15 +3060,18 @@ end
 -- player has none.
 local function ApplyAuraOnly(plate, ov, guid, unit, classFile, enemy, name, isPet)
     local cfg = DB()
-    if not guid and not ov._auraGUID then return false end
+    -- a plate with no GUID can still carry a boss aura, which is looked up by
+    -- name; only the player-aura paths need the GUID.
+    if not guid and not ov._auraGUID
+        and not (addon.RaidDungeon and addon.RaidDungeon:IsEnabled()) then return false end
     ov._specTransitionAt, ov._specTransitionGUID = nil, nil
     ov:ClearAllPoints()
     if enemy then
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
-        ov:SetScale(isPet and (cfg.enemyPetIconSize or 0.8) or (cfg.enemyIconScale or 100) / 100)
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
+        addon.SetIconScale(ov, isPet and (cfg.enemyPetIconSize or 0.8) or (cfg.enemyIconScale or 100) / 100)
     else
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
-        ov:SetScale(isPet and (cfg.petIconSize or 0.8) or cfg.classIconSize or 1)
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
+        addon.SetIconScale(ov, isPet and (cfg.petIconSize or 0.8) or cfg.classIconSize or 1)
         ov.arenaText:Hide()
     end
     ov:SetSize(ICON_SIZE, ICON_SIZE)
@@ -2596,10 +3102,10 @@ local function ShowNameOnly(plate, ov, cfg, enemy, name, classFile, isPet)
     ov._ccTimerExpires, ov._auraDropAt, ov._isQuestion, ov.isTarget = nil, nil, false, false
     ov:ClearAllPoints()
     if enemy then
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
         ov:SetScale(1)
     else
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
         ov:SetScale(cfg.classIconSize or 1)
     end
     ov:SetSize(ICON_SIZE, ICON_SIZE)
@@ -2611,6 +3117,7 @@ local function ShowNameOnly(plate, ov, cfg, enemy, name, classFile, isPet)
 end
 
 local function ApplyFriendly(plate, ov, guid, name, unit, cached)
+    ov._side, ov._unit = "friendly", unit
     local cfg = DB()
     local data = cached or {}
     if unit then
@@ -2763,7 +3270,10 @@ local function ApplyFriendly(plate, ov, guid, name, unit, cached)
     local isTank = data.isTank or specRole == "TANK"
         or (data.spec == "FERAL" and data.feralKind == "BEAR")
     data.specRole, data.isHealer, data.isTank = specRole, isHealer, isTank
-    local isPet = data.isPet or IsPetUnit(unit)
+    -- a pet GUID is a pet even when the plate arrived with no unit token and
+    -- the cache never flagged it: the dispatch above already uses this test,
+    -- and without it the plate drew a class/spec/role icon for a few frames
+    local isPet = data.isPet or IsPetUnit(unit) or IsIconPetGUID(guid)
     local flag = not isPet and FlagForPlate(guid, name) or nil
     local hasFlag = flag ~= nil
     local hasSpec = data.specTexture ~= nil
@@ -2778,9 +3288,9 @@ local function ApplyFriendly(plate, ov, guid, name, unit, cached)
 
     local target = IsTargetPlate(plate, unit) and not isPet
     ov:ClearAllPoints()
-    ov:SetPoint("BOTTOM", plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
+    ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
     local baseScale = cfg.classIconSize or 1
-    ov:SetScale(baseScale)
+    addon.SetIconScale(ov, baseScale)
     ov:SetSize(ICON_SIZE, ICON_SIZE)
 
     if guid then
@@ -2795,6 +3305,7 @@ local function ApplyFriendly(plate, ov, guid, name, unit, cached)
     ov._isQuestion = false
 
     local shown, question, iconScale, iconKind = ApplySelectedIcon(ov, cfg, false, data, classFile, hasFlag, isPet, target)
+    ov._baseIcon = iconKind
     LogIcon(ov, "friendly", guid, name, cfg, false, classFile, data, iconKind, shown)
     if addon._debugEnabled and guid and (addon._debugWatchGUID == guid or unit == "mouseover") then
         local sig = table.concat({
@@ -2826,7 +3337,7 @@ local function ApplyFriendly(plate, ov, guid, name, unit, cached)
     ov._isQuestion = question
 
     ov.icon:Show()
-    ov:SetScale(IconKindScale(baseScale, iconKind, iconScale))
+    addon.SetIconScale(ov, IconKindScale(baseScale, iconKind, iconScale))
     SizeBorderToIcon(ov)
     if iconKind == "UNKNOWN" then ApplyBaseBorder(ov, nil, target, true) else ApplyBaseBorder(ov, classFile, target, false) end
 
@@ -2884,62 +3395,99 @@ local function LogPetIcon(ov, enemy, guid, name, kind, spellID)
     local key = tostring(guid) .. "|" .. tostring(name) .. "|" .. tostring(kind) .. "|" .. tostring(spellID)
     if ov._petIconLogged == key then return end
     ov._petIconLogged = key
-    D("PETICON", "side=%s name=%s guid=%s kind=%s spell=%s",
-        enemy and "enemy" or "friendly", tostring(name), tostring(guid), tostring(kind), tostring(spellID))
+    -- scale is the value the addon SET; plateScale is what the client did to the
+    -- plate this frame (3.3.5a nameplates are world objects, so a distant plate
+    -- is smaller on screen). Without both, "this pet's icon is smaller" cannot
+    -- be told apart from "this pet was farther away".
+    local scale = (ov.GetScale and ov:GetScale()) or 1
+    local plateScale = (ov.plate and ov.plate.GetScale and ov.plate:GetScale()) or 1
+    -- eff is what the player actually sees: the overlay's scale times the
+    -- plate's. It must be the same number for every pet of the same side.
+    D("PETICON", "side=%s name=%s guid=%s kind=%s spell=%s creature=%s class=%s scale=%.2f plateScale=%.2f eff=%.2f",
+        enemy and "enemy" or "friendly", tostring(name), tostring(guid), tostring(kind), tostring(spellID),
+        tostring(CreatureID(guid) or "-"), tostring(PetOwnerClass(guid, name) or "-"),
+        scale, plateScale, scale * plateScale)
 end
 
 local function ApplyPet(plate, ov, guid, unit, enemy, name)
     local cfg = DB()
+    ov._side, ov._unit = enemy and "enemy" or "friendly", unit
     local mode = CurrentDisplayMode(cfg, enemy)
     local hidden
     if enemy then
+        -- a mind-controlled group pet is hostile too, and stays visible
         hidden = cfg.hideEnemyOutsidePvP and not addon.IsInPvPInstance()
+            and not addon.IsGroupMemberGUID(guid)
     else
         hidden = cfg.hideOutsidePvP and not addon.IsInPvPInstance()
     end
-    -- a disabled side draws no pet icon at all.
-    if hidden or not SideEnabled(cfg, enemy) then HideOverlay(plate); return end
+    -- A pet follows the same rules as a player: a boss aura on it draws even
+    -- when the side is off, because "Show on plates" is its only switch.
+    ov._isPet = true
+    -- what this plate draws underneath its auras, for the ICON line and /op why
+    ov._baseIcon = "PET"
+    local function raidOnly()
+        if addon.NameplateApplyRaidOnly(plate, ov, guid, unit, name, enemy, cfg) then
+            ov._isPet = nil
+            return true
+        end
+        return false
+    end
+    -- a disabled side draws no pet icon at all, but never at the cost of a
+    -- boss mechanic the pet is carrying
+    if hidden or not SideEnabled(cfg, enemy) then
+        if not raidOnly() then ov._isPet = nil; HideOverlay(plate) end
+        return
+    end
     if AURA_MODES[mode] then
         if ApplyAuraOnly(plate, ov, guid, unit, nil, enemy, name, true) then
             ApplyPetBorder(ov, PetOwnerClass(guid, name), IsTargetPlate(plate, unit))
         else
             HideOverlay(plate)
         end
+        ov._isPet = nil
         return
     end
     -- "Pet only" ignores the pet toggles (locked); "All" uses them.
     local allowed = mode == "PET"
         or (mode == "ALL" and (enemy and cfg.enemyPetIcon or (not enemy and cfg.petIconsEnabled ~= false)))
-    if not allowed then HideOverlay(plate); return end
+    if not allowed then
+        if not raidOnly() then ov._isPet = nil; HideOverlay(plate) end
+        return
+    end
     if guid then ov._guid = guid end
     ov._specTransitionAt, ov._specTransitionGUID, ov._isQuestion = nil, nil, false
     ov.nameText:Hide(); ov.arenaText:Hide()
     ov:ClearAllPoints()
     local scale
     if enemy then
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
         -- enemy pets have their own "Pet icon scale" (Enemy > Size & position).
         -- the general "Icon scale" no longer applies to pets.
         scale = cfg.enemyPetIconSize or 0.8
     else
-        ov:SetPoint("BOTTOM", plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
+        ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.classIconHorizontalOffset or 0, 8 + (cfg.classIconOffset or 0))
         scale = cfg.petIconSize or 0.8
     end
     ov:SetSize(ICON_SIZE, ICON_SIZE)
-    ov:SetScale(scale)
+    addon.SetIconScale(ov, scale)
     addon.SetCircularTexture(ov.icon, addon.PET_ICON)
     ov.icon:Show()
     local target = IsTargetPlate(plate, unit)
     local ownerClass = PetOwnerClass(guid, name)
     ApplyPetBorder(ov, ownerClass, target)
     -- CC/aura replacement keeps the pet border (it would otherwise redraw grey).
+    -- Raid & Dungeon now applies to pets too: the scan resolves the pet's own
+    -- group-pet token by GUID, and a pet is never matched by name.
     local cc, ccSpell = ApplyAuraOverlay(ov, guid, unit, nil, target, enemy)
+    ov._isPet = nil
     if cc then ApplyPetBorder(ov, ownerClass, target) end
     LogPetIcon(ov, enemy, guid, name, cc and "CC" or "PET", ccSpell)
     ov:Show()
 end
 
 local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
+    ov._side, ov._unit = "enemy", unit
     local cfg = DB()
     local data = cached or {}
     -- the class-colored health bar names the class without any unit
@@ -2956,7 +3504,8 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
     -- Remember that this plate is a player, so a later render without a unit
     -- token (after mouseout) still has proof and is not hidden as an NPC.
     if guid then ov._guid = guid; ov._playerGUID = guid end
-    local isPet = data.isPet or IsPetUnit(unit)
+    -- same as the friendly path: a pet GUID is a pet even with no unit token
+    local isPet = data.isPet or IsPetUnit(unit) or IsIconPetGUID(guid)
     -- A live unit or the class-coloured bar first; a signature/memory class is
     -- applied just below, and only then the class the client itself reported for
     -- this GUID (GetPlayerInfoByGUID via NoteAuraName). A hostile plate with no
@@ -3038,7 +3587,7 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
     ov:SetScale(1)
     ov:SetSize(ICON_SIZE, ICON_SIZE)
     ov:ClearAllPoints()
-    ov:SetPoint("BOTTOM", plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
+    ov:SetPoint("BOTTOM", ov.plate or plate, "TOP", cfg.enemyIconOffsetX or 0, 8 + (cfg.enemyIconOffsetY or 0))
 
     local arenaIndex = cfg.arenaNumbersEnabled and GetArenaIndexForGUID(guid, name)
     if arenaIndex then
@@ -3050,12 +3599,21 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
         ov.arenaText:Hide()
     end
 
-    if not inArena and not inBG and cfg.hideEnemyOutsidePvP then
-        if not arenaIndex then HideOverlay(plate); return end
+    if not inArena and not inBG and cfg.hideEnemyOutsidePvP
+        and not addon.IsGroupMemberGUID(guid) then
+        -- a mind-controlled group member is hostile, but his boss mechanic
+        -- still belongs on his plate: the bypass comes before the hide
+        if not arenaIndex then
+            if addon.NameplateApplyRaidOnly(plate, ov, guid, unit, name, true, cfg) then return end
+            HideOverlay(plate)
+            return
+        end
     end
 
-    -- "Enable enemy icons" off draws nothing but the arena number.
+    -- "Enable enemy icons" off draws nothing but the arena number - unless a
+    -- boss mechanic is on this player, which ignores the side settings.
     if not SideEnabled(cfg, true) then
+        if addon.NameplateApplyRaidOnly(plate, ov, guid, unit, name, true, cfg) then return end
         if arenaIndex then ov:Show() else HideOverlay(plate) end
         return
     end
@@ -3070,6 +3628,7 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
     local target = IsTargetPlate(plate, unit) and not isPet
     data.flag = flag
     local shown, question, iconScale, iconKind = ApplySelectedIcon(ov, cfg, true, data, classFile, hasFlag, isPet, target)
+    ov._baseIcon = iconKind
     LogIcon(ov, "enemy", guid, name, cfg, true, classFile, data, iconKind, shown)
     ov._isQuestion = question
     if not shown then
@@ -3092,7 +3651,7 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
 
     -- the old path hid the icon above and never showed it again (enemies had nothing).
     ov.icon:Show()
-    ov:SetScale(IconKindScale((cfg.enemyIconScale or 100) / 100, iconKind, iconScale))
+    addon.SetIconScale(ov, IconKindScale((cfg.enemyIconScale or 100) / 100, iconKind, iconScale))
     SizeBorderToIcon(ov)
     if iconKind == "UNKNOWN" then ApplyBaseBorder(ov, nil, target, true) else ApplyBaseBorder(ov, classFile, target, false) end
 
@@ -3112,8 +3671,200 @@ local function ApplyEnemy(plate, ov, guid, name, unit, cached, liveClass)
     ov:Show()
 end
 
+-- the plate a debug command should talk about: a name fragment, else the
+-- target's GUID, else the mouseover's
+function addon.FindPlate(text)
+    if not LibNameplates then return nil end
+    local want = text and text ~= "" and text:lower() or nil
+    local tg, mg = UnitGUID("target"), UnitGUID("mouseover")
+    local tn = UnitName("target")
+    for plate in pairs(plates) do
+        local g = LibNameplates.GetGUID and LibNameplates:GetGUID(plate)
+        local n = LibNameplates.GetName and LibNameplates:GetName(plate)
+        if want then
+            if n and n:lower():find(want, 1, true) then return plate end
+        elseif (g and (g == tg or g == mg)) or (not g and n and tn and n == tn) then
+            return plate
+        end
+    end
+end
+
+-- Everything that decided the icon on this plate: the side settings, every
+-- candidate with its tier, and the winner.
+function addon.ExplainPlate(plate)
+    local ov = plates[addon.PlateIdentity(plate)]
+    if not ov then return { "no overlay for that plate" } end
+    local cfg = DB()
+    local RD = addon.RaidDungeon
+    local out = {}
+    local function add(fmt, ...) out[#out + 1] = string.format(fmt, ...) end
+    local guid = LibNameplates.GetGUID and LibNameplates:GetGUID(plate)
+    local name = LibNameplates.GetName and LibNameplates:GetName(plate)
+    local enemy = ov._side == "enemy"
+    -- what kind of pet this is. A guardian's GUID carries its creature ID
+    -- (0xF130 + 24-bit id), which is the number the allow-list is keyed by; a
+    -- real 0xF14 pet carries no creature ID at all, so the shape is named
+    -- instead. Both get the owner class the ring uses.
+    local creature = CreatureID(guid)
+    local petBit = ""
+    if creature then
+        petBit = string.format("  creature=%d  class=%s", creature,
+            tostring(PetOwnerClass(guid, name) or "-"))
+    elseif IsPetGUID(guid) then
+        petBit = string.format("  pet=0xF14  class=%s", tostring(PetOwnerClass(guid, name) or "-"))
+    end
+    add("plate %s  guid=%s  unit=%s  side=%s  target=%s%s", tostring(name), tostring(guid),
+        tostring(ov._unit or "-"), tostring(ov._side or "?"), tostring(ov.isTarget or false), petBit)
+    add("  side icons: %s   display mode: %s   hideOutsidePvP: %s",
+        tostring(SideEnabled(cfg, enemy)), tostring(CurrentDisplayMode(cfg, enemy)),
+        tostring(enemy and cfg.hideEnemyOutsidePvP or cfg.hideOutsidePvP))
+    -- Which identity icons this side actually draws. "side icons: true" alone
+    -- reads as "this plate should have an icon", and under the Raid & Dungeon
+    -- window's Minimal shortcut it does not: class, spec and pet are off while
+    -- the side stays on, so a reader would go looking at the wrong switch.
+    if enemy then
+        add("  icons: class=%s  spec=%s  pet=%s  healer=%s  tank=%s  flag=%s",
+            tostring(cfg.enemyShowClass ~= false), tostring(cfg.enemyShowSpec ~= false),
+            tostring(cfg.enemyPetIcon ~= false), tostring(cfg.enemyHealerIcon ~= false),
+            tostring(cfg.enemyTankIcon ~= false), tostring(cfg.enemyFlagCarrierIcon ~= false))
+    else
+        add("  icons: class=%s  spec=%s  pet=%s  healer=%s  tank=%s",
+            tostring(cfg.showClassIcon ~= false), tostring(cfg.showSpec ~= false),
+            tostring(cfg.petIconsEnabled ~= false), tostring(cfg.useHealerIcon ~= false),
+            tostring(cfg.useTankIcon ~= false))
+    end
+    local cc, aura, buffs, debuffs = AuraSettings(cfg, enemy)
+    add("  CC=%s  auras=%s  buffs=%s  debuffs=%s", tostring(cc), tostring(aura),
+        tostring(buffs), tostring(debuffs))
+    if RD then
+        add("  Show on plates: %s   instance: %s", RD:IsEnabled() and "ON" or "OFF",
+            (RD:CurrentInstance() or {}).name or "not a raid/dungeon")
+    end
+    local base = ov._baseIcon
+    if base then
+        local t = addon.ICON_TIER_OF_KIND and addon.ICON_TIER_OF_KIND[base]
+        add("  base icon: %s%s", tostring(base),
+            t and ("  (" .. (RD and RD:TierLabel(t) or t) .. ")") or "")
+    elseif not ov._iconWinner then
+        add("  base icon: none  (nothing is drawn on this plate)")
+    end
+    local trace = ov._iconTrace or {}
+    add("  candidates (%d):", #trace)
+    local now = GetTime()
+    for _, c in ipairs(trace) do
+        local sname = (c.spellID and GetSpellInfo and GetSpellInfo(c.spellID)) or "?"
+        local extra = ""
+        if c.start and c.duration and c.duration > 0 then
+            extra = string.format("  left=%.1fs", (c.start + c.duration) - now)
+        elseif c.guessed then
+            extra = "  left=guessed"
+        end
+        if c.kind == "cc-off" or c.kind == "aura-off" then
+            extra = extra .. "  BLOCKED (Show on plates is off)"
+        end
+        add("    [%s] %-6s spell=%-7s %s  prio=%s  src=%s%s%s",
+            RD and RD:TierLabel(c.tier) or tostring(c.tier), tostring(c.kind),
+            tostring(c.spellID), tostring(sname), tostring(c.prio),
+            tostring(c.src or "?"), extra,
+            (ov._iconWinner == c) and "  <- WINNER" or "")
+    end
+    -- What the stores hold, not just what won: a missing icon is usually an
+    -- aura the store never received, and this says which one is missing.
+    local key = guid or ov._auraGUID
+    local stack = key and ccStackByGUID[key]
+    local n = 0
+    if stack then for _ in pairs(stack) do n = n + 1 end end
+    if n > 0 then
+        local parts = {}
+        for _, e in pairs(stack) do
+            local left = e.exact and e.expires and (e.expires - now)
+            parts[#parts + 1] = string.format("%s %s src=%s%s", tostring(e.spellID),
+                e.exact and "exact" or "guessed", tostring(e.srcKind or "?"),
+                left and string.format(" left=%.1fs", left) or "")
+        end
+        add("  stored CCs (%d): %s", n, table.concat(parts, " | "))
+    else
+        add("  stored CCs: none")
+    end
+    local stored = key and auraByGUID[key]
+    if stored then
+        add("  stored aura: %s %s src=%s", tostring(stored.spellID), tostring(stored.kind),
+            tostring(stored.srcKind or "?"))
+    else
+        add("  stored aura: none")
+    end
+    local w = ov._iconWinner
+    if w then
+        add("  verdict: %s  tier %s", tostring(w.kind), RD and RD:TierLabel(w.tier) or tostring(w.tier))
+    elseif base then
+        add("  verdict: base icon %s (no aura beat it)", tostring(base))
+    else
+        add("  verdict: nothing drawn")
+    end
+    -- the dataset side of the same question: every aura on the unit and what
+    -- the instance makes of it
+    if RD and ov._unit and UnitExists(ov._unit) then
+        add("")
+        add("dataset view of unit %s:", tostring(ov._unit))
+        for _, line in ipairs(RD:Explain(ov._unit, guid, name, true)) do add("%s", line) end
+    end
+    return out
+end
+
+-- Ground truth for a debugging session: every aura the client reports for a
+-- unit, before any filter, with the dataset row it maps to. When an icon is
+-- missing this answers the first question - is the aura even on the unit -
+-- without anyone having to guess.
+function addon.DumpAuras(text)
+    local out = {}
+    local function add(fmt, ...) out[#out + 1] = string.format(fmt, ...) end
+    local unit
+    if text and text ~= "" then
+        local want = text:lower()
+        if UnitExists(want) then unit = want else unit = FindUnitByName(text) end
+    end
+    if not unit then
+        if UnitExists("mouseover") then unit = "mouseover"
+        elseif UnitExists("target") then unit = "target" end
+    end
+    if not unit then return { "no unit: hover or target one, or /op auras <name>" } end
+    add("auras of %s (%s)  guid=%s", unit, tostring(UnitName(unit)), tostring(UnitGUID(unit)))
+    local n = 0
+    for pass = 1, 2 do
+        local filter = pass == 2 and "HELPFUL" or "HARMFUL"
+        for i = 1, 40 do
+            local aname, _, aicon, _, disp, dur, exp, caster, _, _, spellID = UnitAura(unit, i, filter)
+            if not spellID then break end
+            n = n + 1
+            local left = (exp and dur and dur > 0) and (exp - GetTime()) or nil
+            local row = addon.RaidDungeon and addon.RaidDungeon.abilityByID
+                and addon.RaidDungeon.abilityByID[spellID]
+            -- show the texture the PLATE would draw, not the one the client
+            -- reports: the 256x256 icon is replaced before it reaches a plate,
+            -- and printing the raw path made a repaired aura read as broken.
+            local fixed = addon.FixIcon(aicon)
+            local iconText = addon.IconName(fixed)
+            if fixed ~= aicon then iconText = iconText .. " (client " .. addon.IconName(aicon) .. ")" end
+            add("  %s %-7d %-30s %-7s %s%s%s  icon=%s", pass == 2 and "B" or "H", spellID,
+                tostring(aname):sub(1, 30),
+                left and string.format("%.1fs", left) or "-",
+                disp and disp ~= "" and ("[" .. disp .. "] ") or "",
+                row and ("row=" .. tostring(row.name) .. " " .. tostring(row.cat)) or "row=none",
+                caster and ("  caster=" .. tostring(caster)) or "",
+                iconText)
+        end
+    end
+    if n == 0 then add("  (no auras)") end
+    add("  %d auras", n)
+    return out
+end
+
 UpdatePlate = function(plate)
     if not LibNameplates or not plate then return end
+    stats.renders = stats.renders + 1
+    -- every read below goes through the Blizzard plate: the addon's own frame
+    -- is not in LibNameplates' tables and answers GetName with its level text.
+    plate = addon.PlateIdentity(plate)
     local ov = EnsureOverlay(plate)
     ov._auraGUID = nil
     local reaction = LibNameplates:GetReaction(plate)
@@ -3138,8 +3889,33 @@ UpdatePlate = function(plate)
     -- guardian creature (0xF13 summoned by a player), or - GUID unknown on the
     -- stock client - an NPC-colored plate whose name is a known/seen pet name
     -- (render-only; lets quick hovers and camera moves keep the pet icon).
+    --
+    -- An enemy pet has no unit token at all and its plate often arrives with no
+    -- GUID either. The combat log printed the pet's name with its owner's
+    -- summon, so the name alone recovers the GUID - and a plate with neither a
+    -- unit nor a GUID can never read an aura, which is why a CC'd enemy pet kept
+    -- its paw until it was hovered. Resolve it BEFORE the test, or the branch
+    -- below never opens for it.
+    if not guid and name and ptype ~= "PLAYER" and addon._petGUIDByName then
+        local g = addon._petGUIDByName[name]
+        if g and not IsSuppressedPetGUID(g) and not IsVehicleGUID(g) then guid = g end
+    end
     if (unit and IsPetUnit(unit)) or IsIconPetGUID(guid)
         or (not guid and not unit and ptype == "NPC" and name and KnownPetName(name, isFriendly)) then
+        -- The group's pet tokens are known by name too, so a friendly pet gets a
+        -- real token and an exact aura read instead of a name-only estimate.
+        if not unit and name and isFriendly then
+            local u = addon._petUnitByName and addon._petUnitByName[name]
+            -- The name map is rebuilt on roster and pet events, so it can lag a
+            -- reload or a fresh summon. The player's own pet is always exactly
+            -- one UnitName() away - no map, no guess.
+            if not u and UnitExists("pet") and UnitName("pet") == name then u = "pet" end
+            if u and UnitExists(u) then unit = u end
+        end
+        if unit and not guid then
+            local ug = UnitGUID(unit)
+            if ug then guid = ug end
+        end
         if unit then SyncAuras(unit) end
         ApplyPet(plate, ov, guid, unit, not isFriendly, name)
         return
@@ -3202,6 +3978,14 @@ UpdatePlate = function(plate)
         local provenPlayer = IsPlayerGUID(guid) or liveClass ~= nil
             or (guid ~= nil and (cacheByGUID[guid] ~= nil or ov._playerGUID == guid))
             or (guid ~= nil and addon.SpecMemory and addon.SpecMemory:Get(guid) ~= nil)
+            -- The bar colour is not always class-coloured: a nameplate addon can
+            -- switch ShowClassColorInNameplate off for its own styling, and then a
+            -- hostile player with no GUID yet had nothing to prove him - the plate
+            -- stayed blank until a mouseover taught OPlates who he was. The combat
+            -- log already knows every player by name, so a name that resolves to
+            -- exactly one player (AuraKeyForPlate refuses anything ambiguous) is
+            -- proof enough, and it is the same key the aura lookup below uses.
+            or (guid == nil and name ~= nil and AuraKeyForPlate(name, nil) ~= nil)
         if not provenPlayer then
             HideOverlay(plate)
             return
@@ -3225,6 +4009,9 @@ UpdatePlate = function(plate)
             if key then
                 TryExactUpgrade(key, GetTime())
                 ov._auraGUID = key
+                -- the same single-player name proof can supply the class the bar
+                -- did not colour, so the plate draws his class instead of nothing
+                if not isFriendly and not liveClass then liveClass = KnownClass(key) end
             end
         end
         -- Log only the case worth proving: this plate actually has a CC or aura
@@ -3245,6 +4032,8 @@ UpdatePlate = function(plate)
     if isFriendly then
         local cfg = DB()
         if not SideEnabled(cfg, false) or (cfg.hideOutsidePvP and not addon.IsInPvPInstance()) then
+            -- a boss mechanic still draws: "Show on plates" is its only switch
+            if addon.NameplateApplyRaidOnly(plate, ov, guid, unit, name, false, cfg) then return end
             HideOverlay(plate)
             return
         end
@@ -3256,18 +4045,62 @@ end
 
 RefreshAll = function()
     if not LibNameplates or refreshInProgress then return end
+    local t0 = addon._prof and addon._prof() or nil
     refreshInProgress = true
+    -- A registry entry can outlive the identity it was created with: an addon
+    -- frame registered while LibNameplates had forgotten the plate becomes its
+    -- own key and then draws the same unit a second time, for ever. Re-home
+    -- every such key before the pass; a key that already has a real entry is
+    -- dropped, never drawn twice.
+    local stale = addon._staleKeys
+    if not stale then stale = {}; addon._staleKeys = stale end
+    for k in pairs(plates) do
+        if addon.PlateIdentity(k) ~= k then stale[#stale + 1] = k end
+    end
+    for i = 1, #stale do
+        local k = stale[i]
+        local ov = plates[k]
+        local id = addon.PlateIdentity(k)
+        plates[k] = nil
+        stale[i] = nil
+        if ov then
+            if plates[id] then
+                ov:Hide()
+                if addon._debugEnabled then D("OVERLAY", "dropped a second overlay for %s", tostring(id)) end
+            else
+                plates[id] = ov
+                ov._plateKey = id
+                if addon._debugEnabled then D("OVERLAY", "re-homed overlay %s", tostring(id)) end
+            end
+        end
+    end
     for plate in pairs(plates) do
-        if plate:IsShown() then 
+        local ov = plates[plate]
+        -- the addon's own frame is the one that gets hidden: a TidyPlates plate
+        -- can be switched off while the Blizzard frame underneath stays shown
+        local surface = (ov and ov.plate) or plate
+        if surface:IsShown() then 
             UpdatePlate(plate) 
             -- After UpdatePlate, if plate has name but no GUID, try to sync talent cache by name
-            local ov = plates[plate]
+            ov = plates[plate]
             if ov then
                 local plateGUID = LibNameplates and LibNameplates.GetGUID and LibNameplates:GetGUID(plate)
                 local plateName = LibNameplates and LibNameplates.GetName and LibNameplates:GetName(plate)
-                if plateName and plateName ~= "" and not plateGUID and not ov._guid then
-                    SyncTalentCacheByName(plateName)
-                    UpdatePlate(plate) -- Re-render with synced data
+                -- SyncTalentCacheByName walks the whole talent cache, and the
+                -- re-render ran whether or not it found anything - so every
+                -- GUID-less enemy plate was scanned and drawn a SECOND time on
+                -- every pass, ten times a second. Only look when the name has no
+                -- record yet, at most once every two seconds, and only redraw
+                -- when the lookup actually produced one.
+                if plateName and plateName ~= "" and not plateGUID and not ov._guid
+                    and not cacheByName[plateName] then
+                    local now = GetTime()
+                    if ov._nameSyncFor ~= plateName or now >= (ov._nameSyncAt or 0) then
+                        ov._nameSyncFor, ov._nameSyncAt = plateName, now + 2
+                        if SyncTalentCacheByName(plateName) then
+                            UpdatePlate(plate) -- Re-render with synced data
+                        end
+                    end
                 end
             end
         else 
@@ -3278,6 +4111,8 @@ RefreshAll = function()
     -- both loops on every refresh doubles work and can amplify callbacks from other
     -- nameplate addons. The `plates` registry is the canonical active set after setup.
     refreshInProgress = false
+    stats.refreshes = stats.refreshes + 1
+    if t0 then stats.ms = stats.ms + (addon._prof() - t0) end
 end
 
 local eventFrame = CreateFrame("Frame")
@@ -3322,8 +4157,39 @@ local function RefreshSoon()
 end
 refreshSoonFrame:Hide()
 refreshSoonFrame:SetScript("OnUpdate", function(f)
+    -- Coalesce into one pass, but at most ten a second. In a fight almost every
+    -- event changes an aura somewhere, so "one pass per frame" meant a full
+    -- sweep of every plate 50-60 times a second - measured at 212 plate renders
+    -- a second in one Pit of Saron capture - for a difference nobody can see.
+    -- A pending change is never dropped: the frame stays shown and the pass runs
+    -- as soon as the gap has passed.
+    local now = GetTime()
+    if now < (addon._refreshNotBefore or 0) then return end
     f:Hide()
+    addon._refreshNotBefore = now + 0.1
     RefreshAll()
+    -- Debug only: a whole-screen blink is either the plates' alpha dropping or
+    -- their frames being hidden, and nothing else in the log can tell them
+    -- apart. Census both once a second and print only when the picture moves,
+    -- so one capture answers which of the two it was.
+    if addon._debugEnabled and now >= (addon._censusAt or 0) then
+        addon._censusAt = now + 1
+        local shown, dim = 0, 0
+        for _, ov in pairs(plates) do
+            local s = ov.plate
+            if s and s:IsShown() then
+                shown = shown + 1
+                if (s:GetAlpha() or 1) < 0.5 then dim = dim + 1 end
+            end
+        end
+        local recycles = addon._recycles or 0
+        addon._recycles = 0
+        local prev = addon._census
+        if not prev or math.abs(dim - prev[2]) >= 3 or (prev[1] > 0 and shown == 0) or recycles >= 5 then
+            addon._census = { shown, dim }
+            D("CENSUS", "plates shown=%d dim=%d recycled=%d", shown, dim, recycles)
+        end
+    end
 end)
 
 -- after a target change the client updates plate alphas a frame or two
@@ -3423,7 +4289,7 @@ local function DRCategory(spellID, category)
     return drCat or (category and addon.CrowdControlDRByCategory[category])
 end
 
-local function NoteCrowdControl(destGUID, flags, spellID, category, now, refresh, destName)
+local function NoteCrowdControl(destGUID, flags, spellID, category, now, refresh, destName, srcGUID, srcFlags)
     local cfg = DB()
     if not CCWanted(cfg, DestSide(flags)) then
         if addon._debugEnabled then D("CC", "skip guid=%s spell=%s side=%s (side or CC option off)", tostring(destGUID), tostring(spellID), tostring(DestSide(flags))) end
@@ -3435,7 +4301,16 @@ local function NoteCrowdControl(destGUID, flags, spellID, category, now, refresh
     local base = addon.CrowdControlBaseDuration[spellID] or learnedDuration[spellID]
     local drCat = DRCategory(spellID, category)
     local factor, state = ApplyDR(destGUID, drCat, now, flags, refresh)
-    if addon._debugEnabled then D("CC", "apply guid=%s spell=%s cat=%s dr=%s factor=%s base=%s flags=%s refresh=%s", tostring(destGUID), tostring(spellID), tostring(category), tostring(drCat), tostring(factor), tostring(base), tostring(flags), tostring(refresh)) end
+    -- who applied it, decided once: it sets the tier and it is the first thing
+    -- to check when a CC draws with the wrong colour or the wrong priority
+    local srcKind = addon.AuraSourceKind(srcGUID, srcFlags)
+    if addon._debugEnabled then
+        D("CC", "apply guid=%s spell=%s (%s) cat=%s src=%s dr=%s factor=%s base=%s flags=%s refresh=%s",
+            tostring(destGUID), tostring(spellID),
+            tostring(GetSpellInfo and GetSpellInfo(spellID) or "?"), tostring(category),
+            tostring(srcKind), tostring(drCat), tostring(factor), tostring(base),
+            tostring(flags), tostring(refresh))
+    end
     if state then state.resetAt = now + (base and base * factor or 8) + reset end
     local unit = LiveUnitForGUID(destGUID)
     if unit then
@@ -3443,12 +4318,22 @@ local function NoteCrowdControl(destGUID, flags, spellID, category, now, refresh
         local stack = ccStackByGUID[destGUID]
         local e = stack and stack[spellID]
         if e and e.exact then
+            -- The token read cannot see the caster, so SyncAuras has just filed
+            -- this CC as an encounter aura. The combat log is the only source
+            -- that knows better: without this, every CC on a unit we can read
+            -- (every group member, every enemy with a plate token) drew as a
+            -- boss CC - a player's Frost Nova included.
+            if srcGUID or (type(srcFlags) == "number" and srcFlags ~= 0) then
+                e.srcKind, e.srcGUID = srcKind, srcGUID
+            end
             if state and e.expires then state.resetAt = e.expires + reset end
             return true
         end
     end
     local entry = { icon = addon.GetSpellTexture(spellID), spellID = spellID, category = category, start = now,
-        priority = addon.CrowdControlPriority(category, spellID) }
+        priority = addon.CrowdControlPriority(category, spellID),
+        -- who put it there decides the icon tier (player / pet / encounter)
+        srcKind = srcKind, srcGUID = srcGUID }
     -- the combat log carries the destination name; keep the short form on the
     -- entry so a plate that has never been hovered can find its CC by name even
     -- when the name->GUID map has not caught up yet (see AuraKeyForPlate).
@@ -3486,7 +4371,7 @@ local function AuraWantedSide(cfg, side, spellID, kind)
     return wantDebuffs and debuffSet[spellID] == true
 end
 
-local function NoteWhitelistedAura(destGUID, flags, spellID, auraType, now)
+local function NoteWhitelistedAura(destGUID, flags, spellID, auraType, now, srcGUID, srcFlags)
     local cfg = DB()
     local kind = auraType == "BUFF" and "buff" or "debuff"
     local side = DestSide(flags)
@@ -3501,14 +4386,22 @@ local function NoteWhitelistedAura(destGUID, flags, spellID, auraType, now)
     if unit then
         SyncAuras(unit)
         local e = auraByGUID[destGUID]
-        if e and e.exact then return true end
+        if e and e.exact then
+            -- same as a CC: the token read cannot see the caster, so the
+            -- combat log's classification is the only real one
+            if srcGUID or (type(srcFlags) == "number" and srcFlags ~= 0) then
+                e.srcKind, e.srcGUID = addon.AuraSourceKind(srcGUID, srcFlags), srcGUID
+            end
+            return true
+        end
     end
     local priority = kind == "debuff" and 500 or 250
     local old = auraByGUID[destGUID]
     if old and (not old.expires or old.expires > now) and old.spellID ~= spellID and old.priority > priority then
         return false
     end
-    local entry = { icon = addon.GetSpellTexture(spellID), spellID = spellID, kind = kind, priority = priority, start = now }
+    local entry = { icon = addon.GetSpellTexture(spellID), spellID = spellID, kind = kind, priority = priority, start = now,
+        srcKind = addon.AuraSourceKind(srcGUID, srcFlags), srcGUID = srcGUID }
     local learned = learnedDuration[spellID]
     if learned then
         entry.estimated, entry.duration, entry.expires = true, learned, now + learned
@@ -3776,9 +4669,9 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
                 end
                 if auraTrackActive and (IsPlayerFlags(destFlags) or IsPlayerGUID(destGUID) or IsIconPetGUID(destGUID)) then
                     if category then
-                        if CCEvents.CrowdControl(destGUID, destFlags, spellID, category, now, subEvent == "SPELL_AURA_REFRESH", destName) then changed = true end
+                        if CCEvents.CrowdControl(destGUID, destFlags, spellID, category, now, subEvent == "SPELL_AURA_REFRESH", destName, sourceGUID, sourceFlags) then changed = true end
                     elseif (auraType == "BUFF" or auraType == "DEBUFF")
-                        and CCEvents.WhitelistedAura(destGUID, destFlags, spellID, auraType, now) then
+                        and CCEvents.WhitelistedAura(destGUID, destFlags, spellID, auraType, now, sourceGUID, sourceFlags) then
                         changed = true
                     end
                 end
@@ -3827,6 +4720,7 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
             wipe(groupSpecByGUID); groupSpecCount = 0
             -- pet/guardian render memory starts fresh per world/instance.
             wipe(petOwnerClassByGUID); wipe(petOwnerClassByName); wipe(petSuppressGUID); petInfoCount = 0
+            if addon._petGUIDByName then wipe(addon._petGUIDByName) end
             wipe(seenFriendlyPetNames); wipe(seenEnemyPetNames); wipe(petOwnerNameByGUID); wipe(petOwnerNameByPetName); seenPetCount = 0
         end
         RebuildPetNames(); RememberAllUnits(); RefreshAll(); return
@@ -3850,9 +4744,14 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
     if event == "UPDATE_MOUSEOVER_UNIT" then
         local mguid = UnitGUID("mouseover")
         local mname = UnitFullName and UnitFullName("mouseover") or UnitName("mouseover")
+        -- A pet's UnitClass is its CREATURE class (a wolf reads "WARRIOR"), and
+        -- the addon deliberately never uses it - RememberUnit drops it. Printing
+        -- it raw made a hunter pet look like a warrior in the capture, so the
+        -- field is now honest about what was actually read.
+        local mplayer = UnitIsPlayer and UnitIsPlayer("mouseover")
         local _, mclass = UnitClass("mouseover")
         local mtalent = mguid and addon._TalentCache and addon._TalentCache[mguid]
-        if addon._debugEnabled then D("MOUSEOVER", "UPDATE_MOUSEOVER_UNIT name=%s guid=%s class=%s cacheSpec=%s cacheTex=%s role=%s", tostring(mname), tostring(mguid), tostring(mclass), tostring(mtalent and mtalent.spec), tostring(mtalent and mtalent.specTexture), tostring(mtalent and mtalent.specRole)) end
+        if addon._debugEnabled then D("MOUSEOVER", "UPDATE_MOUSEOVER_UNIT name=%s guid=%s player=%s class=%s cacheSpec=%s cacheTex=%s role=%s", tostring(mname), tostring(mguid), tostring(mplayer and true or false), tostring(mplayer and mclass or "-"), tostring(mtalent and mtalent.spec), tostring(mtalent and mtalent.specTexture), tostring(mtalent and mtalent.specRole)) end
         RememberUnit("mouseover"); SyncAuras("mouseover")
         LearnPetUnit("mouseover") -- also guardians (0xF13), which RememberUnit skips
         if addon.TalentScanner and SpecDetectionNeeded("mouseover") then addon.TalentScanner:Mouseover() end
@@ -3902,7 +4801,8 @@ function callbackOwner:LibNameplates_NewNameplate(_, plate)
     UpdatePlate(plate)
 end
 function callbackOwner:LibNameplates_RecycleNameplate(_, plate)
-    local ov = plates[plate]
+    addon._recycles = (addon._recycles or 0) + 1
+    local ov = plates[addon.PlateIdentity(plate)]
     if ov then 
         ov._guid = nil
         ov._specTransitionAt = nil
@@ -3953,7 +4853,7 @@ function OPlates:SetupNameplateOverlays()
     if LibNameplates.IteratePlates then
         for _, plate in LibNameplates:IteratePlates() do
             if plate then
-                if not plates[plate] then plates[plate] = CreateOverlay(plate) end
+                EnsureOverlay(plate)
                 UpdatePlate(plate)
             end
         end
@@ -4052,6 +4952,8 @@ function stats.Emit()
     p[#p + 1] = string.format("t=%.0f up=%.0fs", now, now - (addon._sessionStartedAt or now))
     p[#p + 1] = string.format("cleu=%d (%.1f/s)", stats.cleu, stats.cleu / window)
     p[#p + 1] = string.format("plates=%d drawn=%d (F%d/E%d) noicon=%d", plates_, drawn, drawnF, drawnE, noicon)
+    p[#p + 1] = string.format("render=%.1f/s refresh=%.1f/s ms=%.1f/s fps=%.0f",
+        stats.renders / window, stats.refreshes / window, stats.ms / window, stats.frames / window)
     p[#p + 1] = string.format("icons F c%d s%d h%d t%d u%d p%d f%d", f.CLASS or 0, f.SPEC or 0,
         f.HEALER or 0, f.TANK or 0, f.UNKNOWN or 0, f.PET or 0, f.FLAG or 0)
     p[#p + 1] = string.format("E c%d s%d h%d t%d u%d p%d f%d", e.CLASS or 0, e.SPEC or 0,
@@ -4085,12 +4987,14 @@ function stats.Emit()
     wipe(stats.icons.friendly); wipe(stats.icons.enemy)
     stats.forms.BEAR, stats.forms.CAT = 0, 0
     stats.hybridKept, stats.hybridMoved = 0, 0
+    stats.renders, stats.refreshes, stats.ms, stats.frames = 0, 0, 0, 0
 end
 addon.PrintStats = stats.Emit
 
 stats.frame = CreateFrame("Frame")
 stats.frame:Hide()
 stats.frame:SetScript("OnUpdate", function(_, elapsed)
+    stats.frames = stats.frames + 1
     local now = GetTime()
     if stats.at == 0 then stats.at = now; return end
     if now - stats.at >= stats.every then stats.Emit() end

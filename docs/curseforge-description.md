@@ -20,6 +20,8 @@ OPlates adds exactly one thing: a single **circular icon above every friendly an
 
 > **It does not replace your nameplates.** TidyPlates, ThreatPlates, Kui Nameplates, NotPlater, ElvUI, etc — keep every bar, every font, every pixel of your setup. OPlates draws on top of it.
 
+**Raid & Dungeon** shows boss mechanics, trash abilities and short notes/hints right on the plate — for every raid and dungeon in 3.3.5a.
+
 This entire idea was put forward and kept running by a project calling **[SweepyBoop's PvP Helper](https://www.curseforge.com/wow/addons/sweepyboops-pvp-helper)**, and since there was no compatible version for 3.3.5a, I decided to create a similar AddOn by myself.
 
 ***
@@ -76,7 +78,7 @@ _The settings window — type /op and everything is here_
 
 ## ⚡ Install in 30 seconds
 
-1.  Grab **`OPlates-v1.20.zip`** from [**Releases**](https://github.com/FreakySphere/OPlates/releases/latest).
+1.  Grab **`OPlates-v2.00.zip`** from [**Releases**](https://github.com/FreakySphere/OPlates/releases/latest).
 2.  Close World of Warcraft completely.
 3.  Extract the **`OPlates`** folder into your addons folder:
 
@@ -131,13 +133,11 @@ The patch is entirely optional. OPlates detects what the client can do and switc
 
 ## 🗺️ Roadmap
 
-Three things are planned. **No dates, no promises** — they ship when they are good enough.
+Two things are planned. **No dates, no promises** — they ship when they are good enough.
 
 **🧱 Plate Filters** Hide individual nameplate elements — names, health bars, power bars, cast bars, icons — from whichever nameplate addon you run. TidyPlates, ThreatPlates, Kui Nameplates, NotPlater, ElvUI: OPlates will be able to strip the pieces you do not want, whatever is drawing them.
 
 **🎨 Aura Filters** A dedicated window with the full set of class, spec and racial buffs and debuffs as circular icons. Tick what you care about, drag to set which aura outranks which — instead of typing spell IDs by hand.
-
-**⚔️ Raid & Dungeon** A PvE layer in the spirit of BigWigs and DBM: when a boss puts something on a raid member, that player's circle becomes that debuff, that mechanic, that thing you must react to — visible on the nameplate itself, where your eyes already are.
 
 ***
 

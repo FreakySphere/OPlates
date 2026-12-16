@@ -4,6 +4,36 @@ All notable public changes to OPlates are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). OPlates uses public release numbers beginning with `1.00`.
 
+## [2.00] - 2026-12-16
+
+**This is a huge update, especially for PvE players.** OPlates now has a full **Raid & Dungeon** layer — boss mechanics, trash abilities, real timers and short notes/hints right on the nameplate — for every raid and dungeon in 3.3.5a, plus a long round of fixes for plates, pets, specs and libraries.
+
+### Added
+
+- **Raid & Dungeon.** New window in `/op`: 75 instances, 456 bosses, 1,598 trash groups, 6,713 abilities. Search, per-ability toggles, priority arrows, difficulty, the client's spell text plus a short note and hint. When a boss puts something on a player, that player's circle becomes the mechanic with its real countdown (CC still wins).
+- **Verified notes and hints** for Ruby Sanctum, Icecrown Citadel, Onyxia's Lair, Trial of the Crusader, Ulduar, The Eye of Eternity, Vault of Archavon, The Obsidian Sanctum and Naxxramas, checked against the client files and 3.3.5a sources. Every other instance shows only the client's tooltip.
+- **Minimal button** in the Raid & Dungeon header — one click turns the plate down to role icons so the boss mechanic is what you see.
+- **`/op tiers` and `/op libs`** — icon priority table and the library versions OPlates actually loaded.
+
+### Fixed
+
+- **LibNameplates `GetTargetNameplate`** returned a random visible plate instead of the target. This is what put PlateBuffs' fear icon on the wrong unit, and could put SCT numbers on the wrong plate.
+- **Pets:** enemy pets no longer need a hover for CC icons, the `pet` + `raidpetN` double-token pet no longer loses its icon, and pet icons respect the pet size setting.
+- **Friendly plates without a GUID** (stock client) now resolve for class, spec and Raid & Dungeon icons.
+- **Mind control:** a mind-controlled group member is no longer hidden by "hide enemy outside PvP" in a dungeon.
+- **Overlord's Brand** no longer draws the broken 256x256 texture the client ships; every 256x256 spell icon is remapped.
+- **Raid & Dungeon icons** follow every size slider, never draw a grey ring, and clear when the aura fades.
+- **Refresh** is batched instead of re-rendering every plate once per frame.
+- **Spec detection:** nine more signatures (Shield Slam, Avenger's Shield, Lava Burst, Haunt, Chaos Bolt, Explosive Shot, ...), and LibNameplates no longer misses a plate created in the same frame another was removed.
+
+### Changed
+
+- **Spec guessing is now on by default** (still toggleable in `/op` → Advanced → Spec guessing).
+- Raid & Dungeon settings are per profile (`OPlatesDB.profile.raidDungeon`).
+- `Art\RaidDungeon.tga` removed — the section uses the client's own Lich King icon.
+- The separate Raid & Dungeon icon-size slider is gone; it uses the plate's size settings.
+- Notes and hints now exist only for the 9 main raids.
+
 ## [1.20] - 2026-11-20
 
 **This is the biggest update OPlates has had.** It remembers players, reads hybrid builds properly, follows druid forms, and the crowd-control layer was audited spell by spell.

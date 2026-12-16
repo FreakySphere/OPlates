@@ -75,7 +75,7 @@ local defaults = {
             classToSpecDelay = 1.0,
             classToSpecDelayEnabled = true,
             drResetSeconds = 18.1,
-            weakSpecSignals = false,
+            weakSpecSignals = true,
             petIconsEnabled = true,
             useFlagCarrierIcon = true,
             enemyFlagCarrierIcon = true,
@@ -163,6 +163,47 @@ local options = {
     },
 }
 
+-- /op libs: what LibStub actually resolved for every library OPlates ships.
+--
+-- An addon that embeds a library can change what OTHER addons load, because
+-- LibStub keeps the highest minor (and the first one on a tie). So this is the
+-- first thing to ask for when someone reports a conflict. Nothing here runs
+-- until the command is typed: the table is built inside the function, so there
+-- is no load-time cost and no per-frame cost at all.
+function addon.DumpLibs()
+    -- the minor each library ships inside OPlates. Update this list when a
+    -- bundled library is replaced.
+    local shipped = {
+        { "AceAddon-3.0", 5 },       { "AceConfig-3.0", 2 },
+        { "AceConsole-3.0", 7 },     { "AceDB-3.0", 21 },
+        { "AceDBOptions-3.0", 12 },  { "AceGUI-3.0", 33 },
+        { "AceLocale-3.0", 2 },      { "AceSerializer-3.0", 3 },
+        { "CallbackHandler-1.0", 8 }, { "LibDataBroker-1.1", 4 },
+        { "LibDBIcon-1.0", 21 },     { "LibNameplates-1.0", 35 },
+    }
+    local out = {
+        string.format("shared libraries (LibStub %s): highest minor wins, first copy wins a tie",
+            tostring(LibStub and LibStub.minor or "?")),
+    }
+    for _, e in ipairs(shipped) do
+        local _, minor = LibStub:GetLibrary(e[1], true)
+        local note
+        if not minor then
+            note = "not registered"
+        elseif minor > e[2] then
+            note = "another addon's copy wins"
+        elseif minor == e[2] then
+            note = "same version (ours, or an identical copy)"
+        else
+            note = "an older copy is running"
+        end
+        out[#out + 1] = string.format("  %-21s loaded %-5s ships %-4s %s",
+            e[1], tostring(minor or "-"), tostring(e[2]), note)
+    end
+    out[#out + 1] = "  LibDeflate: registered as minor 1 by every 1.x build, so LibStub cannot tell copies apart"
+    return out
+end
+
 function OPlates:SetupBlizzardOptions()
     local panel = CreateFrame("Frame", nil, UIParent)
     panel.name = addon.addonTitle
@@ -188,8 +229,16 @@ function OPlates:SetupBlizzardOptions()
     SLASH_OPlates1 = "/op"
     SLASH_OPlates2 = "/oplates"
     SlashCmdList.OPlates = function(msg)
-        msg = string.lower(msg or "")
-        if msg == "debug" or msg == "debug on" then
+        -- the raw text keeps the case a unit name needs; the lowercased copy
+        -- is what the command words are matched against
+        local raw = msg or ""
+        msg = string.lower(raw)
+        if msg == "auras" or msg:match("^auras%s+") then
+            for _, line in ipairs(addon.DumpAuras(raw:match("^%s*auras%s+(.+)$"))) do
+                OPlates:Print(line)
+            end
+            return
+        elseif msg == "debug" or msg == "debug on" then
             if addon._debugEnabled then
                 addon:DebugReset("/op debug on")
             else
@@ -202,6 +251,14 @@ function OPlates:SetupBlizzardOptions()
         elseif msg == "debug reset" then
             addon:DebugReset("/op debug reset")
             return
+        elseif msg == "settings" then
+            -- re-dump the configuration mid-capture, after changing something
+            if addon._debugEnabled then
+                addon:DumpSettings("/op settings")
+            else
+                print("|cffffd200OPlates|r /op debug on first, then /op settings.")
+            end
+            return
         elseif msg == "talent reset" then
             -- Explicit cold-cache test command. Reload also clears render snapshots
             -- and cancels every outstanding request/timer from the old session.
@@ -210,6 +267,34 @@ function OPlates:SetupBlizzardOptions()
             return
         elseif msg == "classic" then
             addon.OpenClassicOptions()
+            return
+        elseif msg == "why" or msg:match("^why%s+") then
+            addon:ExplainPlateCommand(msg:match("^why%s+(.+)$"))
+            return
+        elseif msg == "libs" then
+            for _, line in ipairs(addon.DumpLibs()) do OPlates:Print(line) end
+            return
+        elseif msg == "tiers" then
+            -- OPlates:Print, not addon:Print: addon is the private namespace
+            -- table, and Print lives on the AceAddon object.
+            OPlates:Print("Icon priority, lower wins:")
+            for _, line in ipairs(addon.RaidDungeon:TierLines()) do OPlates:Print(line) end
+            return
+        elseif msg:match("^debug%s+%a") then
+            -- /op debug rd,icon  -> only those tags
+            local tags = msg:match("^debug%s+(.+)$") or ""
+            local set, any = {}, false
+            for tag in tags:gmatch("[^,%s]+") do
+                if tag ~= "on" and tag ~= "off" then
+                    set[tag:upper()] = true
+                    any = true
+                end
+            end
+            if any then
+                addon:SetDebug(true, "/op debug " .. tags)
+                addon._debugTags = set
+                OPlates:Print("Debug tags: " .. tags .. "  (|cff888888/op debug on|r for all)")
+            end
             return
         end
         addon.OpenOptionsWindow()
@@ -220,6 +305,16 @@ end
 -- addon.OpenOptions (it also shows the awesome_wotlk note in the corner).
 -- opens the new themed settings window; addon.OpenOptions (Filters.lua)
 -- also hides an open filter window first. "/op classic" keeps the old window.
+-- /op why [name]: the whole icon decision for one plate.
+function addon:ExplainPlateCommand(text)
+    local plate = self.FindPlate and self.FindPlate(text)
+    if not plate then
+        OPlates:Print("No plate matched. Target the player, hover them, or type /op why <name>.")
+        return
+    end
+    for _, line in ipairs(addon.ExplainPlate(plate)) do OPlates:Print(line) end
+end
+
 addon.OpenOptionsWindow = function()
     if addon.OpenOptions then
         addon.OpenOptions()
@@ -254,6 +349,9 @@ end
 -- the two Healer CC number styles are mutually exclusive (coloured wins).
 addon.MigrateProfile = function(profile)
     local np, misc = profile and profile.nameplates, profile and profile.misc
+    -- the Raid & Dungeon window used to carry its own icon-size slider; boss
+    -- icons now follow the plate's Size & Position, so the saved value is dead.
+    if profile and profile.raidDungeon then profile.raidDungeon.iconScale = nil end
     if np then np.ccUseCustomCooldown, np.ccNumericText = nil, nil end
     if np then
         -- the "Healer-only shortcut" toggle is gone; a saved ON becomes
@@ -273,6 +371,14 @@ addon.MigrateProfile = function(profile)
             np.enemyBuffWhitelist = np.buffWhitelist
             np.enemyDebuffWhitelist = np.debuffWhitelist
         end
+        -- A mode that forces an "Allow" toggle on also locks it on. An imported
+        -- or hand-edited profile can arrive with the toggle off while the mode is
+        -- set: the renderer forces the value anyway (AuraSettings), but the
+        -- locked switch would read "off" and look broken. Keep them in step.
+        if np.friendlyDisplayMode == "BUFFS_ONLY" then np.showBuffs = true end
+        if np.friendlyDisplayMode == "DEBUFFS_ONLY" then np.showDebuffs = true end
+        if np.enemyDisplayMode == "BUFFS_ONLY" then np.enemyShowBuffs = true end
+        if np.enemyDisplayMode == "DEBUFFS_ONLY" then np.enemyShowDebuffs = true end
     end
     if misc then
         misc.healerInCrowdControlUseRotatingRing = nil

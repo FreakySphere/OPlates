@@ -255,6 +255,11 @@ addon.SPEC_SIGNATURES = {
     [29787] = { "WARRIOR", "PROTECTION", 6 }, -- Focused Rage
     [29593] = { "WARRIOR", "PROTECTION", 6 }, -- Improved Defensive Stance
     [50720] = { "WARRIOR", "PROTECTION", 6 }, -- Vigilance
+    -- the spec's own ability, not a talent proc: a Protection warrior presses
+    -- Shield Slam from the first global, so the class icon must not survive it
+    [23922] = { "WARRIOR", "PROTECTION", 9 }, -- Shield Slam
+    [12809] = { "WARRIOR", "PROTECTION", 8 }, -- Concussion Blow
+    [23920] = { "WARRIOR", "PROTECTION", 8 }, -- Spell Reflection
     -- PALADIN
     -- HOLY
     [53563] = { "PALADIN", "HOLY", 10 },      -- Beacon of Light
@@ -282,6 +287,7 @@ addon.SPEC_SIGNATURES = {
     [20925] = { "PALADIN", "PROTECTION", 6 }, -- Holy Shield
     [31785] = { "PALADIN", "PROTECTION", 6 }, -- Spiritual Attunement
     [31848] = { "PALADIN", "PROTECTION", 5 }, -- Sacred Duty
+    [48827] = { "PALADIN", "PROTECTION", 9 }, -- Avenger's Shield
     -- RETRIBUTION
     [53385] = { "PALADIN", "RETRIBUTION", 10 },-- Divine Storm
     [53380] = { "PALADIN", "RETRIBUTION", 9 },-- Righteous Vengeance
@@ -333,6 +339,7 @@ addon.SPEC_SIGNATURES = {
     [34497] = { "HUNTER", "SURVIVAL", 6 },    -- Thrill of the Hunt
     [19386] = { "HUNTER", "SURVIVAL", 6 },    -- Wyvern Sting
     [34491] = { "HUNTER", "SURVIVAL", 5 },    -- Resourcefulness
+    [60053] = { "HUNTER", "SURVIVAL", 10 },   -- Explosive Shot
     -- ROGUE
     -- ASSASSINATION
     [51662] = { "ROGUE", "ASSASSINATION", 10 },-- Hunger For Blood
@@ -473,6 +480,7 @@ addon.SPEC_SIGNATURES = {
     [51483] = { "SHAMAN", "ELEMENTAL", 6 },   -- Storm, Earth and Fire
     [30672] = { "SHAMAN", "ELEMENTAL", 5 },   -- Elemental Precision
     [16578] = { "SHAMAN", "ELEMENTAL", 5 },   -- Lightning Mastery
+    [51505] = { "SHAMAN", "ELEMENTAL", 10 },  -- Lava Burst
     -- ENHANCEMENT
     [51533] = { "SHAMAN", "ENHANCEMENT", 10 },-- Feral Spirit
     [51528] = { "SHAMAN", "ENHANCEMENT", 9 }, -- Maelstrom Weapon
@@ -526,6 +534,7 @@ addon.SPEC_SIGNATURES = {
     [34293] = { "MAGE", "FIRE", 6 },          -- Pyromaniac
     [31641] = { "MAGE", "FIRE", 5 },          -- Blazing Speed
     [11124] = { "MAGE", "FIRE", 5 },          -- Fire Power
+    [11366] = { "MAGE", "FIRE", 7 },          -- Pyroblast
     -- FROST
     [44572] = { "MAGE", "FROST", 10 },        -- Deep Freeze
     [44566] = { "MAGE", "FROST", 9 },         -- Chilled to the Bone
@@ -553,6 +562,7 @@ addon.SPEC_SIGNATURES = {
     [47195] = { "WARLOCK", "AFFLICTION", 6 }, -- Eradication
     [54037] = { "WARLOCK", "AFFLICTION", 5 }, -- Improved Felhunter
     [18271] = { "WARLOCK", "AFFLICTION", 5 }, -- Shadow Mastery
+    [59161] = { "WARLOCK", "AFFLICTION", 10 }, -- Haunt
     -- DEMONOLOGY
     [47241] = { "WARLOCK", "DEMONOLOGY", 10 },-- Metamorphosis
     [47236] = { "WARLOCK", "DEMONOLOGY", 9 }, -- Demonic Pact
@@ -579,6 +589,7 @@ addon.SPEC_SIGNATURES = {
     [30293] = { "WARLOCK", "DESTRUCTION", 6 },-- Soul Leech
     [17954] = { "WARLOCK", "DESTRUCTION", 5 },-- Emberstorm
     [30299] = { "WARLOCK", "DESTRUCTION", 5 },-- Nether Protection
+    [59172] = { "WARLOCK", "DESTRUCTION", 10 },-- Chaos Bolt
     -- DRUID
     -- BALANCE
     [48505] = { "DRUID", "BALANCE", 10 },     -- Starfall
@@ -648,7 +659,7 @@ addon.SPEC_SIGNATURES_BY_ID = {
 -- Spells every spec of a class can train, which lean towards one spec without
 -- proving it: any mage can cast Frostbolt, so Frostbolt does not prove Frost.
 -- They are used ONLY when no real signature is known, and they never replace
--- one - see NoteWeakSpec in Nameplates/Overlay.lua. Off by default.
+-- one - see NoteWeakSpec in Nameplates/Overlay.lua. On by default.
 --
 -- Generated from this client's SkillLineAbility.dbc (trainable, not talent
 -- granted) and cross-checked against SPEC_SIGNATURES above: no entry here is
@@ -1099,14 +1110,46 @@ addon.IsAddOnLoadedSafe = function(name)
     return IsAddOnLoaded(name)
 end
 
+-- One texture in this client is not a 64x64 icon.
+--
+-- Spell_Shadow_PainAndSuffering ships as a 256x256 BLP (checked in
+-- locale-enUS.MPQ) and 3.3.5a draws anything that size through
+-- SetPortraitToTexture as a stretched, streaky mess - the corrupted ring a
+-- player sees on the plate. 30 spells in Spell.dbc point at it, among them
+-- Overlord's Brand, Despair Stricken, Curse of Twisted Flesh, Insanity, Aura of
+-- Lost Hope, Torment, Lich King's Fury, Koltira's Revenge and the Summon
+-- Twisted Visage ranks.
+--
+-- The Raid & Dungeon rows were generated with a repaired icon, but a plate
+-- draws whatever UnitAura reports, so the live path brought the broken texture
+-- straight back. Keyed by TEXTURE, not by spell: every spell that shares it is
+-- covered, including ones no dataset row mentions.
+addon.ICON_FIXUPS = {
+    ["Interface\\Icons\\Spell_Shadow_PainAndSuffering"] = "Interface\\Icons\\Spell_Shadow_PsychicHorrors",
+}
+
+function addon.FixIcon(path)
+    if not path then return path end
+    return addon.ICON_FIXUPS[path] or path
+end
+
+-- the file name of a texture, for the debug lines: "Interface\Icons\X" -> "X".
+-- A capture can then prove which texture a plate drew, which is how the
+-- 256x256 icon should have been caught the first time.
+function addon.IconName(path)
+    if not path then return "-" end
+    return (tostring(path):match("([^\\]+)$")) or tostring(path)
+end
+
 addon.GetSpellTexture = function(spellId)
     if not spellId then return nil end
-    if C_Spell and C_Spell.GetSpellTexture then
-        local tex = C_Spell.GetSpellTexture(spellId)
-        if tex then return tex end
+    local tex
+    if C_Spell and C_Spell.GetSpellTexture then tex = C_Spell.GetSpellTexture(spellId) end
+    if not tex then
+        local _, _, icon = GetSpellInfo(spellId)
+        tex = icon
     end
-    local _, _, icon = GetSpellInfo(spellId)
-    return icon
+    return addon.FixIcon(tex)
 end
 
 addon.IsInPvPInstance = function()
@@ -1156,8 +1199,11 @@ addon.SetRoleTexture = function(texture, role)
 end
 
 -- WotLK's old portrait API is the renderer used by the working C+C foundation.
+-- Every plate icon goes through here, so the one texture this client cannot
+-- draw round is repaired at the door (see ICON_FIXUPS above).
 addon.SetCircularTexture = function(texture, path)
     if not texture then return end
+    path = addon.FixIcon(path)
     texture:SetTexCoord(0, 1, 0, 1)
     if path and SetPortraitToTexture then
         SetPortraitToTexture(texture, path)
@@ -1167,3 +1213,49 @@ addon.SetCircularTexture = function(texture, path)
         texture:SetTexture(nil)
     end
 end
+
+-------------------------------------------------------------------------------
+-- Icon priority: the one order every plate icon is chosen in.
+-------------------------------------------------------------------------------
+-- Lower wins. The plate renders exactly one icon, so this table is the whole
+-- decision, and every debug line quotes it.
+--
+--   1  CC from a player            A
+--   2  whitelisted debuff, player  B
+--   3  whitelisted buff, player    C
+--   4  CC from a player's pet      D
+--   5  whitelisted debuff, pet     E
+--   6  whitelisted buff, pet       F
+--   7  boss CC                     G
+--   8  boss debuff                 H
+--   9  boss buff                   I
+--  10  flag carrier                J
+--  11  pet paw                     (the list has no letter here)
+--  12  healer / tank               K
+--  13  spec                        L
+--  14  class                       M
+--  15  unknown                     N
+--
+-- The pet paw is the only source the written order did not name. It sits above
+-- the role icon because it is the only thing a pet plate can ever show, and
+-- below the flag because a flag carrier is a player.
+addon.ICON_TIER = {
+    CC_PLAYER = 1, DEBUFF_PLAYER = 2, BUFF_PLAYER = 3,
+    CC_PET = 4, DEBUFF_PET = 5, BUFF_PET = 6,
+    CC_BOSS = 7, DEBUFF_BOSS = 8, BUFF_BOSS = 9,
+    FLAG = 10, PET = 11, ROLE = 12, SPEC = 13, CLASS = 14, UNKNOWN = 15,
+}
+
+addon.ICON_TIER_LABEL = {
+    [1] = "A CC (player)", [2] = "B debuff (player)", [3] = "C buff (player)",
+    [4] = "D CC (pet)", [5] = "E debuff (pet)", [6] = "F buff (pet)",
+    [7] = "G CC (boss)", [8] = "H debuff (boss)", [9] = "I buff (boss)",
+    [10] = "J flag", [11] = "K pet", [12] = "L role", [13] = "M spec",
+    [14] = "N class", [15] = "O unknown",
+}
+
+-- the tier of the base icon ApplySelectedIcon chose, for the debug trace
+addon.ICON_TIER_OF_KIND = {
+    FLAG = 10, PET = 11, HEALER = 12, TANK = 12,
+    SPEC = 13, CLASS = 14, UNKNOWN = 15,
+}

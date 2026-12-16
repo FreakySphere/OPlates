@@ -7,7 +7,7 @@
 		LibNameplates tries to function with the default nameplates, Aloft and TidyPlates.
 	Dependencies: LibStub, CallbackHandler-1.0
 ]]
-local MAJOR, MINOR = "LibNameplates-1.0", 34
+local MAJOR, MINOR = "LibNameplates-1.0", 35
 if not LibStub then
 	error(MAJOR .. " requires LibStub.")
 	return
@@ -179,35 +179,93 @@ end
 
 -- Scans and handles new nameplates in the WorldFrame
 do
-	if not lib.scanForPlate then
-		lib.scanForPlate = CreateFrame("frame")
-		local WorldFrame = WorldFrame
-		local prevChildren, curChildren = 0
-		local function IsNamePlate(frame)
-			if frame.RealPlate  -- KhalPlates
-			or frame.extended   -- TidyPlates
-			or frame.UnitFrame  -- ElvUI
-			or frame.kui        -- KuiNameplates
-			or frame.aloftData  -- Aloft
-			then
+	-- One scan frame per library instance, but the OnUpdate is ALWAYS installed
+	-- by whichever copy wins the version race. A lower copy may already have
+	-- created the frame, and guarding SetScript with `if not lib.scanForPlate`
+	-- would then leave that older scan running and silently drop this one.
+	lib.scanForPlate = lib.scanForPlate or CreateFrame("frame")
+	local WorldFrame = WorldFrame
+	local prevChildren, curChildren = 0
+
+	-- Detection has to be at least as wide as every copy this one can replace,
+	-- otherwise a higher version number would see FEWER plates than the one it
+	-- overrode. Three layers: the fields that plate addons set on the frame, the
+	-- default client's border texture, and the anonymous-frame test that the
+	-- newer fork uses for an addon that swaps in its own container.
+	-- A nameplate always carries a health bar; a world-space widget does not.
+	-- Cheap, and it stops the last-resort path from adopting combo-point
+	-- displays, threat lines and the other frames addons parent to WorldFrame.
+	local function HasStatusBarChild(frame)
+		local kids = { frame:GetChildren() }
+		for i = 1, #kids do
+			local k = kids[i]
+			if k and k.GetObjectType and k:GetObjectType() == "StatusBar" then
 				return true
 			end
-			local _, r2 = frame:GetRegions()
-			return r2 and r2:GetObjectType() == "Texture" and r2:GetTexture() == "Interface\\Tooltips\\Nameplate-Border" 
 		end
-		lib.scanForPlate:SetScript("OnUpdate", function()
-			curChildren = WorldFrame:GetNumChildren()
-			if curChildren ~= prevChildren then
-				for i = prevChildren + 1, curChildren do
-					local child = select(i, WorldFrame:GetChildren())
-					if IsNamePlate(child) then
+		return false
+	end
+
+	local function IsNamePlate(frame, strict)
+		if frame.RealPlate    -- KhalPlates
+		or frame.extended     -- TidyPlates
+		or frame.UnitFrame    -- ElvUI
+		or frame.kui          -- KuiNameplates
+		or frame.aloftData    -- Aloft
+		or frame.done         -- caelNamePlates
+		or frame.VirtualPlate -- RefinedBlizzPlates
+		then
+			return true
+		end
+		local _, r2 = frame:GetRegions()
+		if r2 and r2.GetObjectType and r2:GetObjectType() == "Texture"
+			and r2:GetTexture() == "Interface\\Tooltips\\Nameplate-Border" then
+			return true
+		end
+		-- Last resort, for an addon that swaps in its own anonymous container
+		-- and drops the border. Only the once-a-second pass may use it: the tail
+		-- scan is the hot path for genuinely new plates and stays strict, so a
+		-- world-space widget can never be adopted the instant it is created.
+		if strict then return false end
+		if frame:GetName() then return false end
+		if frame:GetID() ~= 0 then return false end
+		if frame:GetObjectType() ~= "Frame" then return false end
+		if frame:GetNumRegions() == 0 then return false end
+		return HasStatusBarChild(frame)
+	end
+
+	-- The child count is not a reliable change signal. The client reuses
+	-- nameplate frames, so a plate can be created in the same frame another one
+	-- is removed: the count does not move, the tail scan never looks at it, and
+	-- that plate stays unregistered for its whole life - no overlay until
+	-- something destroyed and rebuilt it. That is the "my icon only appears
+	-- after I look away and back" report (KuiNameplates in battlegrounds, where
+	-- plates churn every second). Keep the cheap tail scan and add one full pass
+	-- a second; lib.nameplates makes it a no-op for everything already known.
+	local nextFullScan = 0
+	lib.scanForPlate:SetScript("OnUpdate", function()
+		curChildren = WorldFrame:GetNumChildren()
+		local now = GetTime()
+		local fullScan = now >= nextFullScan
+		if fullScan then nextFullScan = now + 1 end
+		if fullScan or curChildren ~= prevChildren then
+			local children = { WorldFrame:GetChildren() }
+			local first = 1
+			if not fullScan and curChildren > prevChildren then
+				first = prevChildren + 1
+			end
+			for i = first, curChildren do
+				local child = children[i]
+				if child and not lib.nameplates[child] and IsNamePlate(child, not fullScan) then
+					-- a full pass only adopts plates that are actually on screen
+					if not fullScan or child:IsShown() then
 						lib:NameplateFirstLoad(child)
 					end
 				end
-				prevChildren = curChildren
 			end
-		end)
-	end
+			prevChildren = curChildren
+		end
+	end)
 end
 
 local function FoundPlateGUID(frame, GUID, unitID)
@@ -1038,13 +1096,36 @@ function lib:GetGUID(frame)
 	end
 end
 
+-- The plate that belongs to the current target, or nil.
+--
+-- This used to return the FIRST shown plate in pairs() order - a different
+-- plate on every call, and never the target's. PlateBuffs calls it from
+-- UpdateTargetPlate() whenever the unit that just gained an aura IS the current
+-- target, so fearing your own target painted the fear icon on whichever plate
+-- happened to come out of the table first: a random NPC, a player, your pet.
+-- The icon then vanished on mouseover, because mouseover rebuilds that plate
+-- from its own unit's auras. NameplateSCT draws the target's damage numbers
+-- through the same call.
+--
+-- Match the GUID first. A plate whose GUID has not resolved yet is stored as
+-- `true` rather than a GUID, so fall back to the name for those only - matching
+-- by name among resolved plates would put the icon on a same-named mob.
 function lib:GetTargetNameplate()
-	if UnitExists("target") then
-		for frame in pairs(self.nameplates) do
-			local f = self.fakePlate[frame] or frame
-			if f:IsShown() and f:GetAlpha() == 1 then
-				return f
+	if not UnitExists("target") then return end
+	local guid = UnitGUID("target")
+	if guid then
+		for frame, plateGUID in pairs(self.nameplates) do
+			if plateGUID == guid and frame:IsShown() then
+				return self.fakePlate[frame] or frame
 			end
+		end
+	end
+	local name = UnitName("target")
+	if not name then return end
+	for frame, plateGUID in pairs(self.nameplates) do
+		if plateGUID == true and frame:IsShown()
+			and self.plateRegions[frame] and lib:GetName(frame) == name then
+			return self.fakePlate[frame] or frame
 		end
 	end
 end

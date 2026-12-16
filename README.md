@@ -33,6 +33,8 @@ OPlates adds exactly one thing: a single **circular icon above every friendly an
 
 **Class/Spec Memory** keeps what you learn — class, spec and role — across reloads and logins, for friends and enemies alike.
 
+**Raid & Dungeon** shows boss mechanics, trash abilities and short notes/hints right on the plate — for every raid and dungeon in 3.3.5a.
+
 ---
 
 ## 📸 See it
@@ -127,7 +129,7 @@ Friendly and enemy plates side by side, healer alerts, tools, profiles — and t
 
 ## ⚡ Install in 30 seconds
 
-1. Grab **`OPlates-v1.20.zip`** from [**Releases**](https://github.com/FreakySphere/OPlates/releases/latest).
+1. Grab **`OPlates-v2.00.zip`** from [**Releases**](https://github.com/FreakySphere/OPlates/releases/latest).
 2. Close World of Warcraft completely.
 3. Extract the **`OPlates`** folder into your addons folder:
 
@@ -200,16 +202,13 @@ log's scrollback — your settings, the CC timers and diminishing-returns tracki
 
 ## 🗺️ Roadmap
 
-Three things are planned. **No dates, no promises** — they ship when they are good enough.
+Two things are planned. **No dates, no promises** — they ship when they are good enough.
 
 **🧱 Plate Filters**
 Hide individual nameplate elements — names, health bars, power bars, cast bars, icons — from whichever nameplate addon you run. TidyPlates, ThreatPlates, Kui Nameplates, NotPlater, ElvUI: OPlates will be able to strip the pieces you do not want, whatever is drawing them.
 
 **🎨 Aura Filters**
 A dedicated window with the full set of class, spec and racial buffs and debuffs as circular icons. Tick what you care about, drag to set which aura outranks which — instead of typing spell IDs by hand.
-
-**⚔️ Raid & Dungeon**
-A PvE layer in the spirit of BigWigs and DBM: when a boss puts something on a raid member, that player's circle becomes that debuff, that mechanic, that thing you must react to — visible on the nameplate itself, where your eyes already are.
 
 ---
 

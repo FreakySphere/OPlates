@@ -1,6 +1,6 @@
 ## Interface: 30300
 ## Title: |cff33aaffO|r|cffffd100Plates|r
-## Notes: |cffffd100Circular class, spec & role icons|r on every nameplate. |cff33aaffLive CC icons|r with countdowns. |cffff5555Healer CC alerts|r with one-click dispel. Arena numbers, class & spec filters. Type |cff00ff00/op|r to start.
+## Notes: |cffffd100Circular class, spec & role icons|r on every nameplate. |cff33aaffLive CC icons|r with countdowns. |cffff5555Healer CC alerts|r with one-click dispel. |cffff8c00Raid & Dungeon|r boss mechanics on the affected player. Arena numbers, class & spec filters. Type |cff00ff00/op|r to start.
 ## Notes-deDE: |cffffd100Runde Klassen-, Spezialisierungs- und Rollensymbole|r auf jeder Namensplakette. |cff33aaffKontrolleffekte live|r mit Countdown. |cffff5555Heiler-CC-Warnungen|r mit Bannen per Klick. Arenanummern, Klassen- & Spezialisierungsfilter. |cff00ff00/op|r
 ## Notes-esES: |cffffd100Iconos circulares de clase, especialización y rol|r en cada placa. |cff33aaffControl de masas en vivo|r con cuenta atrás. |cffff5555Alertas de sanador controlado|r con disipación en un clic. Números de arena, filtros de clase y especialización. |cff00ff00/op|r
 ## Notes-esMX: |cffffd100Iconos circulares de clase, especialización y rol|r en cada placa. |cff33aaffControl de masas en vivo|r con cuenta regresiva. |cffff5555Alertas de sanador controlado|r con disipación en un clic. Números de arena, filtros de clase y especialización. |cff00ff00/op|r
@@ -12,7 +12,7 @@
 ## Notes-zhCN: |cffffd100圆形职业、专精和职责图标|r显示在每个姓名板上。|cff33aaff实时控制图标|r带倒计时。|cffff5555治疗被控警报|r一键驱散。竞技场编号，职业和专精过滤。|cff00ff00/op|r
 ## Notes-zhTW: |cffffd100圓形職業、專精和職責圖示|r顯示在每個名條上。|cff33aaff即時控場圖示|r帶倒數。|cffff5555治療者被控警報|r一鍵驅散。競技場編號，職業和專精過濾。|cff00ff00/op|r
 ## Author: FreakySphere
-## Version: 1.20-WotLK
+## Version: 2.00-WotLK
 ## SavedVariables: OPlatesDB, OPlatesTalentDB, OPlatesSpecMemory
 ## OptionalDeps: Ace3
 ## X-Category: Nameplates
@@ -47,6 +47,8 @@ Common\SpecMemory.lua
 Common\Talents.lua
 Common\Feral.lua
 Common\GroupTalents.lua
+RaidDungeon\Data.lua
+RaidDungeon\Core.lua
 Core.lua
 Profiles\Helpers.lua
 Nameplates\Overlay.lua
@@ -58,4 +60,5 @@ UI\Theme.lua
 UI\Widgets.lua
 UI\Settings.lua
 UI\Support.lua
+RaidDungeon\Options.lua
 

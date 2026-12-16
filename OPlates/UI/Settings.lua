@@ -516,8 +516,8 @@ local NAV = {
     { path = { "nameplates", "advanced" }, icon = ART .. "Advanced", ring = "ADVANCED" },
     { section = "ALERTS" },
     { path = { "healercc" }, icon = ICON_HEALERCC, ring = "HEALERCC" },
-    { reserved = "Raid & Dungeon", icon = ART .. "RaidDungeon", ring = "RAID",
-      desc = "Important boss abilities, raid debuffs and dungeon effects shown right on the affected players' circular icons." },
+    { custom = "raidDungeon", name = "Raid & Dungeon",
+      icon = "Interface\\Icons\\INV_Misc_Head_Dragon_01", ring = "RAID" },
     { section = "GENERAL" },
     { path = { "misc" }, icon = ART .. "Tools", ring = "TOOLS" },
     { path = { "profileSharing" }, icon = ART .. "Share", ring = "SHARE" },
@@ -905,6 +905,35 @@ local function buildWindow()
             b:SetPoint("TOPLEFT", rail, "TOPLEFT", 7, y)
             reservedTip(b, e)
             y = y - (b:GetHeight() + 1)
+        elseif e.custom == "raidDungeon" then
+            local b = makeNavButton(rail, e.name, e.icon, false, e.ring)
+            b:SetPoint("TOPLEFT", rail, "TOPLEFT", 7, y)
+            -- the game icon has no frame of its own; the section's ring colour
+            -- (the same orange the old art carried) frames it like the others.
+            -- The icon is shrunk so icon + ring together are 24 px, exactly the
+            -- size of every other rail medallion.
+            -- The portrait mask is computed from the texture coordinates, so
+            -- the icon must keep 0..1 (cropping it would turn the circle into a
+            -- square). Instead the art is sized so its edge - and the 1 px
+            -- silver frame on it - sits under the ring's band: 21.5 px of art
+            -- inside the 24 px medallion.
+            b.icon:SetWidth(22); b.icon:SetHeight(22)
+            b.iconRing = T.Ring(b, b.icon, 20, T.RING.RAID, 1)
+            b.label:ClearAllPoints()
+            b.label:SetPoint("LEFT", b, "LEFT", 36, 0)
+            b.label:SetPoint("RIGHT", b, "RIGHT", -30, 0)
+            local badge = T.Text(b, 8, T.GOLD, "OUTLINE")
+            badge:SetPoint("RIGHT", b, "RIGHT", -6, 0)
+            badge:SetText("NEW")
+            b:SetScript("OnClick", function() S.OpenRaidDungeon() end)
+            b:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:SetText("Raid & Dungeon", T.GOLD[1], T.GOLD[2], T.GOLD[3])
+                GameTooltip:AddLine("Every boss and trash mechanic that lands on a player, with its own switch and priority.", 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            y = y - (b:GetHeight() + 1)
         else
             local g = root and groupAt(root, e.path)
             local text = e.path[1] == "home" and "Home" or (g and member("name", g, root, e.path, appName))
@@ -960,6 +989,7 @@ end
 -- The options table can be rebuilt by RegisterOptionsTable; pages are cheap to
 -- rebuild, so drop the cache whenever the table identity changes.
 function S.Open(path)
+    if addon.RaidDungeon and addon.RaidDungeon.Close then addon.RaidDungeon:Close() end
     if not win then win = buildWindow() end
     local root = getRoot()
     if root ~= win.root then
@@ -979,6 +1009,11 @@ end
 function S.OpenSupport()
     if win then win:Hide() end
     if addon.UISupport and addon.UISupport.Open then addon.UISupport.Open() end
+end
+
+function S.OpenRaidDungeon()
+    if win then win:Hide() end
+    if addon.RaidDungeon and addon.RaidDungeon.Open then addon.RaidDungeon:Open() end
 end
 
 function S.IsShown() return win and win:IsShown() and true or false end
